@@ -134,6 +134,7 @@ fun NativeComposerBar(
     isVoiceListening: Boolean = false,
     isFloatingOverlay: Boolean = false,
     isUsageOpen: Boolean = false,
+    isControlsMenuOpen: Boolean = false,
     focusRequester: FocusRequester? = null,
     onFocusChanged: (Boolean) -> Unit = {},
     onSend: (fromHardwareKeyboard: Boolean) -> Unit,
@@ -144,7 +145,7 @@ fun NativeComposerBar(
     onAttachClick: () -> Unit,
     onClearAttachments: () -> Unit = {},
     onVoiceClick: () -> Unit,
-    onSwitchToWebComposer: () -> Unit
+    onToggleControlsMenu: () -> Unit
 ) {
     Surface(
         modifier = modifier.fillMaxWidth(),
@@ -177,7 +178,7 @@ fun NativeComposerBar(
                         .padding(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    // Top bar: Model selector chip, Permissions chip, and Switch-to-Web button
+                    // Top bar: Model selector chip, Permissions chip, and Quick controls menu button
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -234,20 +235,35 @@ fun NativeComposerBar(
                             }
                         }
 
-                        // Quick fallback to the web composer (e.g. for @ mentions or / slash commands)
-                        Box(
+                        // Quick controls & settings floating menu toggle
+                        Surface(
+                            shape = CircleShape,
+                            color = if (isControlsMenuOpen) {
+                                MaterialTheme.colorScheme.primary.copy(alpha = 0.22f)
+                            } else {
+                                Color.Transparent
+                            },
                             modifier = Modifier
                                 .size(32.dp)
                                 .clip(CircleShape)
-                                .clickable(onClick = onSwitchToWebComposer),
-                            contentAlignment = Alignment.Center
+                                .clickable(onClick = onToggleControlsMenu)
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.Tune,
-                                contentDescription = "Switch to web input",
-                                tint = ComposerMutedText,
-                                modifier = Modifier.size(18.dp)
-                            )
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Default.Tune,
+                                    contentDescription = if (isControlsMenuOpen) {
+                                        "Close controls menu"
+                                    } else {
+                                        "Open controls menu"
+                                    },
+                                    tint = if (isControlsMenuOpen) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        ComposerMutedText
+                                    },
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                         }
                     }
 

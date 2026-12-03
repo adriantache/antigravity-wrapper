@@ -436,6 +436,12 @@ class ComposerBridgeProtocolTest {
     }
 
     @Test
+    fun floatingControlPill_isHiddenWhenNativeComposerIsActive() {
+        assertFalse(shouldShowFloatingControlPill(showNativeComposer = true))
+        assertTrue(shouldShowFloatingControlPill(showNativeComposer = false))
+    }
+
+    @Test
     fun usageFocusGuards_preventStealingFocusWhenUnfocusedAndPreserveWhenFocused() {
         assertFalse(shouldBlockWebViewFocusDuringUsage(isLoadingUsage = false, isComposerFocused = false))
         assertFalse(shouldBlockWebViewFocusDuringUsage(isLoadingUsage = false, isComposerFocused = true))

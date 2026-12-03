@@ -32,6 +32,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -76,6 +78,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -97,6 +100,7 @@ import com.adriantache.antigravitywrapper.data.PreferencesManager
 import com.adriantache.antigravitywrapper.ui.components.AntigravityWebView
 import com.adriantache.antigravitywrapper.ui.components.ConnectionErrorOverlay
 import com.adriantache.antigravitywrapper.ui.components.FloatingControlPill
+import com.adriantache.antigravitywrapper.ui.components.FloatingControlsMenuPill
 import com.adriantache.antigravitywrapper.ui.components.ModelPickerBottomSheet
 import com.adriantache.antigravitywrapper.ui.components.NativeComposerBar
 import com.adriantache.antigravitywrapper.ui.components.PermissionsPickerBottomSheet
@@ -271,8 +275,9 @@ fun AntigravityApp(
     var isLoadingPermissions by remember { mutableStateOf(false) }
     var availablePermissions by remember { mutableStateOf<List<PermissionOption>>(emptyList()) }
 
-    // Floating Usage card state (stays above composer without changing focus/keyboard state)
+    // Floating Usage card & composer controls menu state (stays above composer without changing focus/keyboard state)
     var showUsageCard by remember { mutableStateOf(false) }
+    var showControlsMenu by remember { mutableStateOf(false) }
     var isLoadingUsage by remember { mutableStateOf(false) }
     var blockWebViewFocusForUsage by remember { mutableStateOf(false) }
     var suppressNativeFocusUntilMs by remember { mutableLongStateOf(0L) }
@@ -333,6 +338,7 @@ fun AntigravityApp(
                     draftText = draftsByConversation[newKey].orEmpty()
                     attachedFileNames = emptyList()
                     showUsageCard = false
+                    showControlsMenu = false
                 }
                 composerState = state
             },
@@ -635,6 +641,7 @@ fun AntigravityApp(
     LaunchedEffect(showNativeComposer) {
         if (!showNativeComposer) {
             isComposerFocused = false
+            showControlsMenu = false
             voiceDictationController.cancel()
         }
     }
@@ -781,6 +788,10 @@ fun AntigravityApp(
 
     // Back gesture interception
     BackHandler(enabled = true) {
+        if (showControlsMenu) {
+            showControlsMenu = false
+            return@BackHandler
+        }
         if (showUsageCard) {
             showUsageCard = false
             isLoadingUsage = false
@@ -1030,6 +1041,61 @@ fun AntigravityApp(
                     )
                 }
 
+                // Floating quick-controls menu directly above the composer's controls button
+                val controlsMenuBoxModifier = if (splitPlacement != null) {
+                    Modifier
+                        .align(Alignment.BottomStart)
+                        .offset(x = splitPlacement.first)
+                        .width(splitPlacement.second)
+                        .padding(
+                            end = 10.dp,
+                            bottom = composerHeightDp + imeCurrentOverlapDp + 4.dp
+                        )
+                } else {
+                    Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(
+                            end = 10.dp,
+                            bottom = composerHeightDp + imeCurrentOverlapDp + 4.dp
+                        )
+                }
+
+                Box(
+                    modifier = controlsMenuBoxModifier,
+                    contentAlignment = Alignment.BottomEnd
+                ) {
+                    AnimatedVisibility(
+                        visible = showControlsMenu,
+                        enter = fadeIn() + scaleIn(transformOrigin = TransformOrigin(1f, 1f)),
+                        exit = fadeOut() + scaleOut(transformOrigin = TransformOrigin(1f, 1f))
+                    ) {
+                        FloatingControlsMenuPill(
+                            onSwitchToWebComposer = {
+                                voiceDictationController.cancel()
+                                isNativeComposerEnabled = false
+                                preferencesManager.isNativeComposerEnabled = false
+                                coroutineScope.launch {
+                                    snackbarHostState.currentSnackbarData?.dismiss()
+                                    snackbarHostState.showSnackbar(
+                                        message = "Switched to web input (use ⋮ to switch back)",
+                                        duration = SnackbarDuration.Short
+                                    )
+                                }
+                            },
+                            onRefresh = {
+                                hasConnectionError = false
+                                webViewInstance?.reload()
+                            },
+                            onOpenSettings = {
+                                showSettingsDialog = true
+                            },
+                            onDismiss = {
+                                showControlsMenu = false
+                            }
+                        )
+                    }
+                }
+
                 NativeComposerBar(
                     modifier = composerModifier.onGloballyPositioned { coords ->
                         composerHeightPx = coords.size.height
@@ -1044,6 +1110,7 @@ fun AntigravityApp(
                     isVoiceListening = isVoiceListening,
                     isFloatingOverlay = isSplitLayout,
                     isUsageOpen = showUsageCard,
+                    isControlsMenuOpen = showControlsMenu,
                     focusRequester = composerFocusRequester,
                     onFocusChanged = { focused ->
                         isComposerFocused = focused
@@ -1055,6 +1122,7 @@ fun AntigravityApp(
                         val hasContent = draftText.trim().isNotEmpty() || attachedFileNames.isNotEmpty()
                         if (hasContent && !isSendingMessage) {
                             showUsageCard = false
+                            showControlsMenu = false
                             lastSendWasHardwareKeyboard = fromHardwareKeyboard
                             isSendingMessage = true
                             val posted = webBridge.sendMessage(draftText)
@@ -1072,6 +1140,7 @@ fun AntigravityApp(
                     },
                     onOpenModelPicker = {
                         showUsageCard = false
+                        showControlsMenu = false
                         showModelSheet = true
                         isLoadingModels = true
                         if (!webBridge.requestModels()) {
@@ -1079,6 +1148,7 @@ fun AntigravityApp(
                         }
                     },
                     onOpenUsage = {
+                        showControlsMenu = false
                         if (showUsageCard) {
                             showUsageCard = false
                             isLoadingUsage = false
@@ -1090,6 +1160,7 @@ fun AntigravityApp(
                         }
                     },
                     onOpenPermissionsPicker = {
+                        showControlsMenu = false
                         showPermissionsSheet = true
                         isLoadingPermissions = true
                         if (!webBridge.requestPermissions()) {
@@ -1122,16 +1193,14 @@ fun AntigravityApp(
                             }
                         }
                     },
-                    onSwitchToWebComposer = {
-                        voiceDictationController.cancel()
-                        isNativeComposerEnabled = false
-                        preferencesManager.isNativeComposerEnabled = false
-                        coroutineScope.launch {
-                            snackbarHostState.currentSnackbarData?.dismiss()
-                            snackbarHostState.showSnackbar(
-                                message = "Switched to web input (use ⋮ to switch back)",
-                                duration = SnackbarDuration.Short
-                            )
+                    onToggleControlsMenu = {
+                        if (showControlsMenu) {
+                            showControlsMenu = false
+                        } else {
+                            showUsageCard = false
+                            isLoadingUsage = false
+                            blockWebViewFocusForUsage = false
+                            showControlsMenu = true
                         }
                     }
                 )
@@ -1175,26 +1244,29 @@ fun AntigravityApp(
                 )
             }
 
-            // Floating quick controls pill
-            FloatingControlPill(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(end = 16.dp, top = 16.dp),
-                showComposerToggle = composerState.hasComposer && !hasConnectionError,
-                isNativeComposerEnabled = isNativeComposerEnabled,
-                onToggleNativeComposer = {
-                    val next = !isNativeComposerEnabled
-                    isNativeComposerEnabled = next
-                    preferencesManager.isNativeComposerEnabled = next
-                },
-                onRefresh = {
-                    hasConnectionError = false
-                    webViewInstance?.reload()
-                },
-                onOpenSettings = {
-                    showSettingsDialog = true
-                }
-            )
+            // Floating quick controls pill (hidden when native composer is active, since its controls
+            // button opens the same floating menu directly above the input bar)
+            if (shouldShowFloatingControlPill(showNativeComposer)) {
+                FloatingControlPill(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(end = 16.dp, top = 16.dp),
+                    showComposerToggle = composerState.hasComposer && !hasConnectionError,
+                    isNativeComposerEnabled = isNativeComposerEnabled,
+                    onToggleNativeComposer = {
+                        val next = !isNativeComposerEnabled
+                        isNativeComposerEnabled = next
+                        preferencesManager.isNativeComposerEnabled = next
+                    },
+                    onRefresh = {
+                        hasConnectionError = false
+                        webViewInstance?.reload()
+                    },
+                    onOpenSettings = {
+                        showSettingsDialog = true
+                    }
+                )
+            }
 
             // Native Model Picker Bottom Sheet
             if (showModelSheet) {
@@ -1287,6 +1359,10 @@ fun AntigravityApp(
         }
     }
 }
+
+internal fun shouldShowFloatingControlPill(
+    showNativeComposer: Boolean
+): Boolean = !showNativeComposer
 
 internal fun shouldBlockWebViewFocusDuringUsage(
     isLoadingUsage: Boolean,
