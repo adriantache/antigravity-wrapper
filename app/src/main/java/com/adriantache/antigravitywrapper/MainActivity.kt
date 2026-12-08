@@ -85,6 +85,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
@@ -92,9 +94,11 @@ import androidx.core.view.WindowInsetsCompat
 import com.adriantache.antigravitywrapper.bridge.AntigravityWebBridge
 import com.adriantache.antigravitywrapper.bridge.AttachedFilePayload
 import com.adriantache.antigravitywrapper.bridge.BridgeConfig
+import com.adriantache.antigravitywrapper.bridge.ComposerBridgeProtocol
 import com.adriantache.antigravitywrapper.bridge.ComposerState
 import com.adriantache.antigravitywrapper.bridge.ModelOption
 import com.adriantache.antigravitywrapper.bridge.PermissionOption
+import com.adriantache.antigravitywrapper.bridge.SlashCommandOption
 import com.adriantache.antigravitywrapper.bridge.UsageSection
 import com.adriantache.antigravitywrapper.data.PreferencesManager
 import com.adriantache.antigravitywrapper.ui.components.AntigravityWebView
@@ -105,6 +109,7 @@ import com.adriantache.antigravitywrapper.ui.components.ModelPickerBottomSheet
 import com.adriantache.antigravitywrapper.ui.components.NativeComposerBar
 import com.adriantache.antigravitywrapper.ui.components.PermissionsPickerBottomSheet
 import com.adriantache.antigravitywrapper.ui.components.SettingsDialog
+import com.adriantache.antigravitywrapper.ui.components.SlashCommandsOverlayCard
 import com.adriantache.antigravitywrapper.ui.components.UsageOverlayCard
 import com.adriantache.antigravitywrapper.ui.components.dispatchEscapeEvent
 import com.adriantache.antigravitywrapper.ui.theme.AntigravityWrapperTheme
@@ -229,6 +234,7 @@ fun AntigravityApp(
     var isPullToRefreshEnabled by remember { mutableStateOf(preferencesManager.isPullToRefreshEnabled) }
     var isNativeComposerEnabled by remember { mutableStateOf(preferencesManager.isNativeComposerEnabled) }
     var isShowVoiceButtonEnabled by remember { mutableStateOf(preferencesManager.isShowVoiceButtonEnabled) }
+    val latestIsNativeComposerEnabled by rememberUpdatedState(isNativeComposerEnabled)
 
     var webViewInstance by remember { mutableStateOf<WebView?>(null) }
     var isRefreshing by remember { mutableStateOf(false) }
@@ -250,7 +256,9 @@ fun AntigravityApp(
         }
     }
     var activeConversationKey by rememberSaveable { mutableStateOf("") }
-    var draftText by rememberSaveable { mutableStateOf("") }
+    var draftFieldValue by rememberSaveable(stateSaver = TextFieldValue.Saver) {
+        mutableStateOf(TextFieldValue(""))
+    }
     var attachedFileNames by remember { mutableStateOf<List<String>>(emptyList()) }
     var isAttachingFiles by remember { mutableStateOf(false) }
     var isSendingMessage by remember { mutableStateOf(false) }
@@ -283,6 +291,47 @@ fun AntigravityApp(
     var suppressNativeFocusUntilMs by remember { mutableLongStateOf(0L) }
     var usageSections by remember { mutableStateOf<List<UsageSection>>(emptyList()) }
     var showAllUsageSections by remember { mutableStateOf(false) }
+
+    // Slash commands & skills autocomplete state (per-conversation cache)
+    val slashCommandsByConversation = remember { mutableStateMapOf<String, List<SlashCommandOption>>() }
+    val slashLoadedConversations = remember { mutableStateMapOf<String, Boolean>() }
+    var isLoadingSlashCommands by remember { mutableStateOf(false) }
+    var blockWebViewFocusForSlash by remember { mutableStateOf(false) }
+    var slashPopupDismissedForStart by remember { mutableIntStateOf(-1) }
+    var slashSelectedIndex by remember { mutableIntStateOf(0) }
+
+    fun applyWebViewFocusBlock(wv: WebView?, block: Boolean) {
+        if (wv == null) return
+        if (block) {
+            if (!wv.hasFocus()) {
+                wv.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+                wv.isFocusable = false
+                wv.isFocusableInTouchMode = false
+            }
+        } else {
+            wv.isFocusable = true
+            wv.isFocusableInTouchMode = true
+            wv.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+        }
+    }
+
+    fun updateDraftFieldValue(updated: TextFieldValue) {
+        draftFieldValue = updated
+        val key = activeConversationKey.ifBlank { composerState.conversationKey }
+        if (key.isNotBlank()) {
+            activeConversationKey = key
+            if (updated.text.isNotEmpty()) {
+                draftsByConversation[key] = updated.text
+            } else {
+                draftsByConversation.remove(key)
+            }
+        }
+    }
+
+    fun setProgrammaticDraft(updated: String, cursor: Int = updated.length) {
+        val clamped = cursor.coerceIn(0, updated.length)
+        updateDraftFieldValue(TextFieldValue(text = updated, selection = TextRange(clamped)))
+    }
 
     val handleDownloadOutcome: (DownloadOutcome) -> Unit = { outcome ->
         coroutineScope.launch {
@@ -325,20 +374,28 @@ fun AntigravityApp(
             configuredServerUrlProvider = { latestConfiguredUrl },
             onComposerStateChanged = { state ->
                 val newKey = state.conversationKey
+                val isNative = latestIsNativeComposerEnabled
                 if (state.hasComposer && newKey.isNotBlank() && newKey != activeConversationKey) {
                     if (activeConversationKey.isNotBlank()) {
-                        if (draftText.isNotEmpty()) {
-                            draftsByConversation[activeConversationKey] = draftText
+                        val currentDraft = draftFieldValue.text
+                        if (currentDraft.isNotEmpty()) {
+                            draftsByConversation[activeConversationKey] = currentDraft
                         } else {
                             draftsByConversation.remove(activeConversationKey)
                         }
-                        preferencesManager.saveDraft(activeConversationKey, draftText)
+                        preferencesManager.saveDraft(activeConversationKey, currentDraft)
                     }
                     activeConversationKey = newKey
-                    draftText = draftsByConversation[newKey].orEmpty()
+                    if (isNative) {
+                        setProgrammaticDraft(draftsByConversation[newKey].orEmpty())
+                    } else {
+                        setProgrammaticDraft("")
+                    }
                     attachedFileNames = emptyList()
                     showUsageCard = false
                     showControlsMenu = false
+                    slashPopupDismissedForStart = -1
+                    slashSelectedIndex = 0
                 }
                 composerState = state
             },
@@ -374,6 +431,7 @@ fun AntigravityApp(
                     suppressNativeFocusUntilMs = System.currentTimeMillis() + 600L
                 }
                 blockWebViewFocusForUsage = false
+                applyWebViewFocusBlock(webViewInstance, blockWebViewFocusForSlash)
             },
             onScrollStateChanged = { canScroll ->
                 innerSpaCanScrollUp = canScroll
@@ -381,7 +439,7 @@ fun AntigravityApp(
             onSendResult = { ok, error ->
                 isSendingMessage = false
                 if (ok) {
-                    draftText = ""
+                    setProgrammaticDraft("")
                     if (activeConversationKey.isNotBlank()) {
                         draftsByConversation.remove(activeConversationKey)
                         preferencesManager.saveDraft(activeConversationKey, "")
@@ -420,11 +478,53 @@ fun AntigravityApp(
                 }
             },
             onRequestNativeFocus = {
-                if (shouldAcceptNativeFocusRequest(isLoadingUsage, System.currentTimeMillis(), suppressNativeFocusUntilMs)) {
+                if (shouldAcceptNativeFocusRequest(isLoadingUsage || isLoadingSlashCommands, System.currentTimeMillis(), suppressNativeFocusUntilMs)) {
                     pendingNativeFocus = true
                 }
             },
-            onDownloadOutcome = handleDownloadOutcome
+            onDownloadOutcome = handleDownloadOutcome,
+            onWebDraftChanged = { text, convKey, isSnapshot ->
+                val currentIsNative = latestIsNativeComposerEnabled
+                if (!currentIsNative || isSnapshot) {
+                    val resolvedKey = convKey.ifBlank { activeConversationKey.ifBlank { composerState.conversationKey } }
+                    if (convKey.isNotBlank() && activeConversationKey.isNotBlank() && convKey != activeConversationKey) {
+                        if (text.isNotEmpty()) {
+                            draftsByConversation[convKey] = text
+                        } else {
+                            draftsByConversation.remove(convKey)
+                        }
+                        preferencesManager.saveDraft(convKey, text)
+                    } else {
+                        if (resolvedKey.isNotBlank()) {
+                            activeConversationKey = resolvedKey
+                        }
+                        if (text != draftFieldValue.text) {
+                            setProgrammaticDraft(text)
+                        }
+                        if (resolvedKey.isNotBlank()) {
+                            if (text.isNotEmpty()) {
+                                draftsByConversation[resolvedKey] = text
+                            } else {
+                                draftsByConversation.remove(resolvedKey)
+                            }
+                            preferencesManager.saveDraft(resolvedKey, text)
+                        }
+                    }
+                }
+            },
+            onSlashCommandsLoaded = { convKey, items, _ ->
+                val key = convKey.ifBlank {
+                    activeConversationKey.ifBlank { composerState.conversationKey }.ifBlank { "default" }
+                }
+                slashCommandsByConversation[key] = items
+                slashLoadedConversations[key] = true
+                isLoadingSlashCommands = false
+                if (!blockWebViewFocusForSlash) {
+                    suppressNativeFocusUntilMs = System.currentTimeMillis() + 600L
+                }
+                blockWebViewFocusForSlash = false
+                applyWebViewFocusBlock(webViewInstance, blockWebViewFocusForUsage)
+            }
         )
     }
 
@@ -456,19 +556,6 @@ fun AntigravityApp(
         }
     }
 
-    fun updateDraftText(updated: String) {
-        draftText = updated
-        val key = activeConversationKey.ifBlank { composerState.conversationKey }
-        if (key.isNotBlank()) {
-            activeConversationKey = key
-            if (updated.isNotEmpty()) {
-                draftsByConversation[key] = updated
-            } else {
-                draftsByConversation.remove(key)
-            }
-        }
-    }
-
     fun showMicrophonePermissionSnackbar(message: String) {
         coroutineScope.launch {
             snackbarHostState.currentSnackbarData?.dismiss()
@@ -491,7 +578,9 @@ fun AntigravityApp(
         }
     }
 
-    val latestUpdateDraftText by rememberUpdatedState(::updateDraftText)
+    val latestUpdateDraftText by rememberUpdatedState<(String) -> Unit> { updated ->
+        setProgrammaticDraft(updated)
+    }
     val latestShowVoiceError by rememberUpdatedState<(String, Boolean) -> Unit> { message, isPermissionError ->
         if (isPermissionError) {
             showMicrophonePermissionSnackbar(message)
@@ -531,13 +620,13 @@ fun AntigravityApp(
                 ?.trim()
                 .orEmpty()
             if (spoken.isNotEmpty()) {
-                updateDraftText(VoiceInputHelper.mergeVoiceTranscript(draftText, spoken))
+                setProgrammaticDraft(VoiceInputHelper.mergeVoiceTranscript(draftFieldValue.text, spoken))
             }
         }
     }
 
     fun startNativeVoiceDictation() {
-        when (voiceDictationController.start(draftText)) {
+        when (voiceDictationController.start(draftFieldValue.text)) {
             VoiceStartResult.STARTED -> Unit
             VoiceStartResult.FALLBACK_TO_INTENT -> {
                 try {
@@ -578,6 +667,41 @@ fun AntigravityApp(
         0
     }
 
+    fun switchNativeComposerMode(enabled: Boolean, showSwitchToWebHint: Boolean = false) {
+        isNativeComposerEnabled = enabled
+        preferencesManager.isNativeComposerEnabled = enabled
+        webBridge.updateConfig(
+            BridgeConfig(
+                nativeComposerEnabled = enabled,
+                showVoiceButton = isShowVoiceButtonEnabled,
+                isTablet = isTablet,
+                isDesktopMode = isDesktopMode,
+                enhancedWebComposer = true,
+                composerSpacerPx = if (enabled) composerSpacerPx else 0
+            )
+        )
+        if (!enabled) {
+            voiceDictationController.cancel()
+            showUsageCard = false
+            showControlsMenu = false
+            isLoadingSlashCommands = false
+            blockWebViewFocusForSlash = false
+            applyWebViewFocusBlock(webViewInstance, blockWebViewFocusForUsage)
+            webBridge.setDraft(draftFieldValue.text, focus = true)
+            if (showSwitchToWebHint) {
+                coroutineScope.launch {
+                    snackbarHostState.currentSnackbarData?.dismiss()
+                    snackbarHostState.showSnackbar(
+                        message = "Switched to web input (use ⋮ to switch back)",
+                        duration = SnackbarDuration.Short
+                    )
+                }
+            }
+        } else {
+            webBridge.requestDraft()
+        }
+    }
+
     // Push live config updates into the iframe whenever toggles, screen width, or split-view spacer change
     LaunchedEffect(isNativeComposerEnabled, isShowVoiceButtonEnabled, isTablet, isDesktopMode, composerSpacerPx) {
         webBridge.updateConfig(
@@ -593,10 +717,17 @@ fun AntigravityApp(
     }
 
     // Debounce persisting the active conversation's draft to SharedPreferences
-    LaunchedEffect(activeConversationKey, draftText) {
+    LaunchedEffect(activeConversationKey, draftFieldValue.text) {
         if (activeConversationKey.isNotBlank()) {
             delay(400L)
-            preferencesManager.saveDraft(activeConversationKey, draftText)
+            preferencesManager.saveDraft(activeConversationKey, draftFieldValue.text)
+        }
+    }
+
+    // Sync initial draft when entering a conversation in Web input mode
+    LaunchedEffect(activeConversationKey, isNativeComposerEnabled, composerState.hasComposer) {
+        if (!isNativeComposerEnabled && composerState.hasComposer && activeConversationKey.isNotBlank()) {
+            webBridge.requestDraft()
         }
     }
 
@@ -669,31 +800,125 @@ fun AntigravityApp(
         )
         isLoadingUsage = true
         blockWebViewFocusForUsage = shouldBlock
-        if (!shouldBlock) {
+        if (shouldBlock) {
+            applyWebViewFocusBlock(webViewInstance, true)
+        } else {
             suppressNativeFocusUntilMs = System.currentTimeMillis() + 5000L
         }
         if (!webBridge.requestUsage()) {
             isLoadingUsage = false
             blockWebViewFocusForUsage = false
+            applyWebViewFocusBlock(webViewInstance, blockWebViewFocusForSlash)
         }
     }
 
-    // Only block WebView focusability while scraping Usage if the native composer currently owns focus.
+    fun startSlashCommandsFetch(preserveComposerFocus: Boolean, query: String = "") {
+        val shouldBlock = shouldBlockWebViewFocusDuringUsage(
+            isLoadingUsage = true,
+            isComposerFocused = preserveComposerFocus
+        )
+        isLoadingSlashCommands = true
+        blockWebViewFocusForSlash = shouldBlock
+        if (shouldBlock) {
+            applyWebViewFocusBlock(webViewInstance, true)
+        } else {
+            suppressNativeFocusUntilMs = System.currentTimeMillis() + 3000L
+        }
+        if (!webBridge.requestSlashCommands(query)) {
+            isLoadingSlashCommands = false
+            blockWebViewFocusForSlash = false
+            applyWebViewFocusBlock(webViewInstance, blockWebViewFocusForUsage)
+        }
+    }
+
+    val activeSlashMatch = if (showNativeComposer) {
+        ComposerBridgeProtocol.findActiveSlashQuery(
+            text = draftFieldValue.text,
+            cursorIndex = draftFieldValue.selection.end,
+            hasSelection = !draftFieldValue.selection.collapsed
+        )
+    } else {
+        null
+    }
+    val slashConvKey = activeConversationKey.ifBlank { composerState.conversationKey }.ifBlank { "default" }
+    val cachedSlashCommands = slashCommandsByConversation[slashConvKey].orEmpty()
+    val hasFetchedSlashForConv = slashLoadedConversations[slashConvKey] == true
+    val filteredSlashCommands = remember(cachedSlashCommands, activeSlashMatch?.query) {
+        ComposerBridgeProtocol.filterSlashCommands(
+            commands = cachedSlashCommands,
+            query = activeSlashMatch?.query.orEmpty()
+        )
+    }
+
+    LaunchedEffect(activeSlashMatch?.startIndex) {
+        if (activeSlashMatch == null || activeSlashMatch.startIndex != slashPopupDismissedForStart) {
+            slashPopupDismissedForStart = -1
+        }
+    }
+
+    LaunchedEffect(filteredSlashCommands) {
+        slashSelectedIndex = if (filteredSlashCommands.isEmpty()) {
+            0
+        } else {
+            slashSelectedIndex.coerceIn(0, filteredSlashCommands.lastIndex)
+        }
+    }
+
+    LaunchedEffect(showNativeComposer, activeSlashMatch != null, slashConvKey, hasFetchedSlashForConv) {
+        if (showNativeComposer &&
+            activeSlashMatch != null &&
+            !hasFetchedSlashForConv &&
+            !isLoadingSlashCommands
+        ) {
+            startSlashCommandsFetch(preserveComposerFocus = isComposerFocused)
+        }
+    }
+
+    LaunchedEffect(isLoadingSlashCommands) {
+        if (isLoadingSlashCommands) {
+            delay(2500L)
+            if (isLoadingSlashCommands) {
+                isLoadingSlashCommands = false
+                blockWebViewFocusForSlash = false
+                applyWebViewFocusBlock(webViewInstance, blockWebViewFocusForUsage)
+            }
+        }
+    }
+
+    val showSlashOverlay = showNativeComposer &&
+        activeSlashMatch != null &&
+        slashPopupDismissedForStart != activeSlashMatch.startIndex &&
+        (isLoadingSlashCommands ||
+            filteredSlashCommands.isNotEmpty() ||
+            (hasFetchedSlashForConv && cachedSlashCommands.isEmpty()))
+
+    LaunchedEffect(showSlashOverlay) {
+        if (showSlashOverlay) {
+            showUsageCard = false
+            showControlsMenu = false
+        }
+    }
+
+    fun selectSlashCommandOption(option: SlashCommandOption) {
+        val match = activeSlashMatch ?: return
+        val (updatedText, newCursor) = ComposerBridgeProtocol.applySlashCommandSelection(
+            text = draftFieldValue.text,
+            match = match,
+            command = option.command
+        )
+        setProgrammaticDraft(updatedText, newCursor)
+        slashPopupDismissedForStart = -1
+        slashSelectedIndex = 0
+    }
+
+    // Only block WebView focusability while scraping Usage/Slash commands if the native composer currently owns focus.
     // Calling isFocusable = false while WebView itself holds focus triggers View.clearFocus() ->
     // rootViewRequestFocus(), which would unexpectedly focus BasicTextField and open the keyboard.
-    DisposableEffect(blockWebViewFocusForUsage, webViewInstance) {
-        val wv = webViewInstance
-        if (blockWebViewFocusForUsage && wv != null && !wv.hasFocus()) {
-            wv.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
-            wv.isFocusable = false
-            wv.isFocusableInTouchMode = false
-        }
+    val shouldBlockWebViewFocus = blockWebViewFocusForUsage || blockWebViewFocusForSlash
+    DisposableEffect(shouldBlockWebViewFocus, webViewInstance) {
+        applyWebViewFocusBlock(webViewInstance, shouldBlockWebViewFocus)
         onDispose {
-            if (wv != null) {
-                wv.isFocusable = true
-                wv.isFocusableInTouchMode = true
-                wv.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
-            }
+            applyWebViewFocusBlock(webViewInstance, false)
         }
     }
 
@@ -788,6 +1013,10 @@ fun AntigravityApp(
 
     // Back gesture interception
     BackHandler(enabled = true) {
+        if (showSlashOverlay) {
+            slashPopupDismissedForStart = activeSlashMatch.startIndex
+            return@BackHandler
+        }
         if (showControlsMenu) {
             showControlsMenu = false
             return@BackHandler
@@ -935,6 +1164,10 @@ fun AntigravityApp(
                         isAttachingFiles = false
                         lastGoBackIndex = -1
                         lastGoBackUrl = ""
+                        slashCommandsByConversation.clear()
+                        slashLoadedConversations.clear()
+                        isLoadingSlashCommands = false
+                        blockWebViewFocusForSlash = false
                     },
                     onPageFinished = {
                         isPageLoading = false
@@ -1004,6 +1237,43 @@ fun AntigravityApp(
                         .padding(bottom = imeCurrentOverlapDp)
                 }
 
+                // Floating Slash Commands & Skills card directly above the input bar (preserves focus & keyboard)
+                if (showSlashOverlay) {
+                    val slashModifier = if (splitPlacement != null) {
+                        Modifier
+                            .align(Alignment.BottomStart)
+                            .offset(x = splitPlacement.first)
+                            .width(splitPlacement.second)
+                            .padding(bottom = composerHeightDp + imeCurrentOverlapDp + 4.dp)
+                    } else {
+                        Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .padding(bottom = composerHeightDp + imeCurrentOverlapDp + 4.dp)
+                    }
+
+                    SlashCommandsOverlayCard(
+                        modifier = slashModifier,
+                        commands = filteredSlashCommands,
+                        selectedIndex = slashSelectedIndex,
+                        isLoading = isLoadingSlashCommands,
+                        query = activeSlashMatch.query,
+                        onSelect = ::selectSlashCommandOption,
+                        onRefresh = {
+                            startSlashCommandsFetch(
+                                preserveComposerFocus = isComposerFocused,
+                                query = ""
+                            )
+                        },
+                        onSwitchToWebInput = {
+                            switchNativeComposerMode(enabled = false, showSwitchToWebHint = true)
+                        },
+                        onDismiss = {
+                            slashPopupDismissedForStart = activeSlashMatch.startIndex
+                        }
+                    )
+                }
+
                 // Floating Usage card directly above the input bar (preserves focus & keyboard)
                 if (showUsageCard) {
                     val usageModifier = if (splitPlacement != null) {
@@ -1071,16 +1341,7 @@ fun AntigravityApp(
                     ) {
                         FloatingControlsMenuPill(
                             onSwitchToWebComposer = {
-                                voiceDictationController.cancel()
-                                isNativeComposerEnabled = false
-                                preferencesManager.isNativeComposerEnabled = false
-                                coroutineScope.launch {
-                                    snackbarHostState.currentSnackbarData?.dismiss()
-                                    snackbarHostState.showSnackbar(
-                                        message = "Switched to web input (use ⋮ to switch back)",
-                                        duration = SnackbarDuration.Short
-                                    )
-                                }
+                                switchNativeComposerMode(enabled = false, showSwitchToWebHint = true)
                             },
                             onRefresh = {
                                 hasConnectionError = false
@@ -1100,8 +1361,8 @@ fun AntigravityApp(
                     modifier = composerModifier.onGloballyPositioned { coords ->
                         composerHeightPx = coords.size.height
                     },
-                    text = draftText,
-                    onTextChange = ::updateDraftText,
+                    value = draftFieldValue,
+                    onValueChange = ::updateDraftFieldValue,
                     composerState = composerState,
                     attachedFileNames = attachedFileNames,
                     isAttaching = isAttachingFiles,
@@ -1111,21 +1372,41 @@ fun AntigravityApp(
                     isFloatingOverlay = isSplitLayout,
                     isUsageOpen = showUsageCard,
                     isControlsMenuOpen = showControlsMenu,
+                    isSlashMenuOpen = showSlashOverlay && filteredSlashCommands.isNotEmpty(),
                     focusRequester = composerFocusRequester,
                     onFocusChanged = { focused ->
                         isComposerFocused = focused
+                    },
+                    onSlashMenuMoveSelection = { delta ->
+                        if (filteredSlashCommands.isNotEmpty()) {
+                            val count = filteredSlashCommands.size
+                            slashSelectedIndex = ((slashSelectedIndex + delta) % count + count) % count
+                        }
+                    },
+                    onSlashMenuConfirmSelection = {
+                        val chosen = filteredSlashCommands.getOrNull(slashSelectedIndex)
+                        if (chosen != null) {
+                            selectSlashCommandOption(chosen)
+                            true
+                        } else {
+                            false
+                        }
+                    },
+                    onSlashMenuDismiss = {
+                        activeSlashMatch?.let { slashPopupDismissedForStart = it.startIndex }
                     },
                     onSend = { fromHardwareKeyboard ->
                         if (isVoiceListening) {
                             voiceDictationController.cancel()
                         }
-                        val hasContent = draftText.trim().isNotEmpty() || attachedFileNames.isNotEmpty()
+                        val currentDraft = draftFieldValue.text
+                        val hasContent = currentDraft.trim().isNotEmpty() || attachedFileNames.isNotEmpty()
                         if (hasContent && !isSendingMessage) {
                             showUsageCard = false
                             showControlsMenu = false
                             lastSendWasHardwareKeyboard = fromHardwareKeyboard
                             isSendingMessage = true
-                            val posted = webBridge.sendMessage(draftText)
+                            val posted = webBridge.sendMessage(currentDraft)
                             if (!posted) {
                                 isSendingMessage = false
                                 lastSendWasHardwareKeyboard = false
@@ -1254,9 +1535,7 @@ fun AntigravityApp(
                     showComposerToggle = composerState.hasComposer && !hasConnectionError,
                     isNativeComposerEnabled = isNativeComposerEnabled,
                     onToggleNativeComposer = {
-                        val next = !isNativeComposerEnabled
-                        isNativeComposerEnabled = next
-                        preferencesManager.isNativeComposerEnabled = next
+                        switchNativeComposerMode(enabled = !isNativeComposerEnabled)
                     },
                     onRefresh = {
                         hasConnectionError = false
@@ -1339,7 +1618,10 @@ fun AntigravityApp(
                         isDesktopMode = preferencesManager.isDesktopMode
                         isKeepScreenOn = preferencesManager.isKeepScreenOn
                         isPullToRefreshEnabled = preferencesManager.isPullToRefreshEnabled
-                        isNativeComposerEnabled = preferencesManager.isNativeComposerEnabled
+                        val newNativeComposer = preferencesManager.isNativeComposerEnabled
+                        if (newNativeComposer != isNativeComposerEnabled) {
+                            switchNativeComposerMode(enabled = newNativeComposer)
+                        }
                         isShowVoiceButtonEnabled = preferencesManager.isShowVoiceButtonEnabled
                         if (urlChanged) {
                             webViewInstance?.loadUrl(newUrl)

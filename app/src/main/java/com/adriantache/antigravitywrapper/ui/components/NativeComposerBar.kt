@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -58,6 +59,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
@@ -69,11 +71,13 @@ import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -81,6 +85,7 @@ import com.adriantache.antigravitywrapper.bridge.ComposerBridgeProtocol
 import com.adriantache.antigravitywrapper.bridge.ComposerState
 import com.adriantache.antigravitywrapper.bridge.ModelOption
 import com.adriantache.antigravitywrapper.bridge.PermissionOption
+import com.adriantache.antigravitywrapper.bridge.SlashCommandOption
 import com.adriantache.antigravitywrapper.bridge.UsageQuotaItem
 import com.adriantache.antigravitywrapper.bridge.UsageSection
 
@@ -114,6 +119,12 @@ internal fun resolveExternalKeyboardEnterAction(
     }
 }
 
+internal fun shouldConsumeUnconsumedDirectionalKey(key: Key): Boolean =
+    key == Key.DirectionUp ||
+        key == Key.DirectionDown ||
+        key == Key.DirectionLeft ||
+        key == Key.DirectionRight
+
 private fun isHardwareKeyboardEvent(nativeEvent: android.view.KeyEvent): Boolean {
     if (nativeEvent.deviceId <= 0) return false
     val device = InputDevice.getDevice(nativeEvent.deviceId) ?: return false
@@ -124,8 +135,8 @@ private fun isHardwareKeyboardEvent(nativeEvent: android.view.KeyEvent): Boolean
 @Composable
 fun NativeComposerBar(
     modifier: Modifier = Modifier,
-    text: String,
-    onTextChange: (String) -> Unit,
+    value: TextFieldValue,
+    onValueChange: (TextFieldValue) -> Unit,
     composerState: ComposerState,
     attachedFileNames: List<String> = emptyList(),
     isAttaching: Boolean = false,
@@ -135,8 +146,12 @@ fun NativeComposerBar(
     isFloatingOverlay: Boolean = false,
     isUsageOpen: Boolean = false,
     isControlsMenuOpen: Boolean = false,
+    isSlashMenuOpen: Boolean = false,
     focusRequester: FocusRequester? = null,
     onFocusChanged: (Boolean) -> Unit = {},
+    onSlashMenuMoveSelection: (Int) -> Unit = {},
+    onSlashMenuConfirmSelection: () -> Boolean = { false },
+    onSlashMenuDismiss: () -> Unit = {},
     onSend: (fromHardwareKeyboard: Boolean) -> Unit,
     onStop: () -> Unit,
     onOpenModelPicker: () -> Unit,
@@ -322,6 +337,7 @@ fun NativeComposerBar(
                         }
                     }
 
+                    val text = value.text
                     val hasContent = text.isNotBlank() || attachedFileNames.isNotEmpty()
                     val showStop = composerState.isGenerating && !hasContent && !isSending
                     val canSend = hasContent && !isSending
@@ -379,8 +395,8 @@ fun NativeComposerBar(
                                 )
                             }
                             BasicTextField(
-                                value = text,
-                                onValueChange = onTextChange,
+                                value = value,
+                                onValueChange = onValueChange,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .then(
@@ -393,8 +409,45 @@ fun NativeComposerBar(
                                     .onFocusChanged { focusState ->
                                         onFocusChanged(focusState.isFocused)
                                     }
+                                    .focusProperties {
+                                        up = FocusRequester.Cancel
+                                        down = FocusRequester.Cancel
+                                        left = FocusRequester.Cancel
+                                        right = FocusRequester.Cancel
+                                    }
                                     .onPreviewKeyEvent { keyEvent ->
                                         val isEnter = keyEvent.key == Key.Enter || keyEvent.key == Key.NumPadEnter
+                                        if (isSlashMenuOpen && keyEvent.type == KeyEventType.KeyDown) {
+                                            when (keyEvent.key) {
+                                                Key.Escape -> {
+                                                    onSlashMenuDismiss()
+                                                    return@onPreviewKeyEvent true
+                                                }
+                                                Key.DirectionDown -> {
+                                                    onSlashMenuMoveSelection(1)
+                                                    return@onPreviewKeyEvent true
+                                                }
+                                                Key.DirectionUp -> {
+                                                    onSlashMenuMoveSelection(-1)
+                                                    return@onPreviewKeyEvent true
+                                                }
+                                                Key.Tab -> {
+                                                    if (onSlashMenuConfirmSelection()) {
+                                                        return@onPreviewKeyEvent true
+                                                    }
+                                                }
+                                                else -> {
+                                                    if (isEnter &&
+                                                        isHardwareKeyboardEvent(keyEvent.nativeKeyEvent) &&
+                                                        !keyEvent.isShiftPressed &&
+                                                        keyEvent.nativeKeyEvent.repeatCount == 0 &&
+                                                        onSlashMenuConfirmSelection()
+                                                    ) {
+                                                        return@onPreviewKeyEvent true
+                                                    }
+                                                }
+                                            }
+                                        }
                                         val action = resolveExternalKeyboardEnterAction(
                                             isEnterKey = isEnter,
                                             isHardwareKeyboard = isHardwareKeyboardEvent(keyEvent.nativeKeyEvent),
@@ -411,6 +464,9 @@ fun NativeComposerBar(
                                             EnterKeyAction.CONSUME_ONLY -> true
                                             EnterKeyAction.PASS_THROUGH -> false
                                         }
+                                    }
+                                    .onKeyEvent { keyEvent ->
+                                        shouldConsumeUnconsumedDirectionalKey(keyEvent.key)
                                     },
                                 textStyle = TextStyle(
                                     color = Color.White,
@@ -1180,6 +1236,248 @@ private fun UsageRingGauge(
                 useCenter = false,
                 style = stroke
             )
+        }
+    }
+}
+
+/**
+ * Compact floating slash-command & skills autocomplete card anchored directly above
+ * [NativeComposerBar] inside the main layout so typing `/` never steals focus or dismisses the IME.
+ */
+@Composable
+fun SlashCommandsOverlayCard(
+    modifier: Modifier = Modifier,
+    commands: List<SlashCommandOption>,
+    selectedIndex: Int,
+    isLoading: Boolean,
+    query: String,
+    onSelect: (SlashCommandOption) -> Unit,
+    onRefresh: () -> Unit,
+    onSwitchToWebInput: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 10.dp),
+        shape = RoundedCornerShape(24.dp),
+        color = ComposerCardBg,
+        border = BorderStroke(1.dp, ComposerBorder),
+        shadowElevation = 10.dp
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.AutoAwesome,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = if (query.isBlank()) "Commands & Skills" else "Commands & Skills • /$query",
+                    color = Color.White,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .clickable(enabled = !isLoading, onClick = onRefresh),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Refresh,
+                        contentDescription = "Refresh commands",
+                        tint = ComposerMutedText,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onDismiss),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = "Close commands",
+                        tint = ComposerMutedText,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            }
+
+            when {
+                isLoading -> {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(52.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(20.dp),
+                            strokeWidth = 2.dp
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Text(
+                            text = "Loading commands…",
+                            color = ComposerMutedText,
+                            fontSize = 13.sp
+                        )
+                    }
+                }
+                commands.isEmpty() -> {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 4.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "No slash commands found",
+                            color = ComposerMutedText,
+                            fontSize = 12.sp,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Surface(
+                            shape = CircleShape,
+                            color = ComposerChipBg,
+                            modifier = Modifier
+                                .height(28.dp)
+                                .clip(CircleShape)
+                                .clickable(onClick = onRefresh)
+                        ) {
+                            Box(
+                                modifier = Modifier.padding(horizontal = 10.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "Retry",
+                                    color = Color.White,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                        }
+                        Surface(
+                            shape = CircleShape,
+                            color = ComposerChipBg,
+                            modifier = Modifier
+                                .height(28.dp)
+                                .clip(CircleShape)
+                                .clickable(onClick = onSwitchToWebInput)
+                        ) {
+                            Box(
+                                modifier = Modifier.padding(horizontal = 10.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "Web input",
+                                    color = Color.White,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                        }
+                    }
+                }
+                else -> {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 220.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        itemsIndexed(commands) { index, option ->
+                            val isSelected = index == selectedIndex
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = if (isSelected) {
+                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                                } else {
+                                    ComposerChipBg.copy(alpha = 0.65f)
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .clickable { onSelect(option) }
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Text(
+                                            text = option.command,
+                                            color = if (isSelected) {
+                                                MaterialTheme.colorScheme.primary
+                                            } else {
+                                                Color.White
+                                            },
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false)
+                                        )
+                                        if (option.category.isNotBlank()) {
+                                            Surface(
+                                                shape = RoundedCornerShape(8.dp),
+                                                color = ComposerCardBg
+                                            ) {
+                                                Text(
+                                                    text = option.category,
+                                                    color = ComposerMutedText,
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    maxLines = 1,
+                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                    if (option.description.isNotBlank()) {
+                                        Text(
+                                            text = option.description,
+                                            color = ComposerMutedText,
+                                            fontSize = 12.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

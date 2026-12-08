@@ -1,14 +1,18 @@
 package com.adriantache.antigravitywrapper
 
+import androidx.compose.ui.input.key.Key
 import com.adriantache.antigravitywrapper.bridge.AntigravityBridgeScript
 import com.adriantache.antigravitywrapper.bridge.AntigravityDownloadScript
 import com.adriantache.antigravitywrapper.bridge.BridgeConfig
 import com.adriantache.antigravitywrapper.bridge.BridgeEvent
 import com.adriantache.antigravitywrapper.bridge.ComposerBridgeProtocol
+import com.adriantache.antigravitywrapper.bridge.SlashCommandOption
+import com.adriantache.antigravitywrapper.bridge.SlashQueryMatch
 import com.adriantache.antigravitywrapper.bridge.UsageQuotaItem
 import com.adriantache.antigravitywrapper.bridge.UsageSection
 import com.adriantache.antigravitywrapper.ui.components.EnterKeyAction
 import com.adriantache.antigravitywrapper.ui.components.resolveExternalKeyboardEnterAction
+import com.adriantache.antigravitywrapper.ui.components.shouldConsumeUnconsumedDirectionalKey
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -469,5 +473,150 @@ class ComposerBridgeProtocolTest {
         assertTrue(downloadScript.contains("installDownloadInterceptor"))
         assertTrue(downloadScript.contains("exportBlob"))
         assertTrue(downloadScript.contains("blob:null/"))
+    }
+
+    @Test
+    fun bridgeScript_supportsDraftSyncAndSlashCommandScraping() {
+        val script = AntigravityBridgeScript.SCRIPT
+        assertTrue(script.contains("readEditorText"))
+        assertTrue(script.contains("setLexicalDraft"))
+        assertTrue(script.contains("scrapeSlashCommands"))
+        assertTrue(script.contains("webDraftChanged"))
+        assertTrue(script.contains("webDraftSnapshot"))
+        assertTrue(script.contains("slashCommandsList"))
+        assertTrue(script.contains("agy-scraping-slash"))
+    }
+
+    @Test
+    fun parseEvent_draftAndSlashCommands_parseNormalizeAndDeduplicate() {
+        val changed = ComposerBridgeProtocol.parseEvent(
+            """{"type":"webDraftChanged","text":"Hello world","conversationKey":"id:abc"}"""
+        ) as BridgeEvent.WebDraftChanged
+        assertEquals("Hello world", changed.text)
+        assertEquals("id:abc", changed.conversationKey)
+        assertFalse(changed.isSnapshot)
+
+        val snapshot = ComposerBridgeProtocol.parseEvent(
+            """{"type":"webDraftSnapshot","text":"Synced","conversationKey":"id:xyz"}"""
+        ) as BridgeEvent.WebDraftChanged
+        assertEquals("Synced", snapshot.text)
+        assertEquals("id:xyz", snapshot.conversationKey)
+        assertTrue(snapshot.isSnapshot)
+
+        val slash = ComposerBridgeProtocol.parseEvent(
+            """
+            {
+              "type": "slashCommandsList",
+              "conversationKey": "id:abc",
+              "ok": true,
+              "items": [
+                {"command": "plan", "label": "plan", "description": "Switch to planning mode", "category": "Commands"},
+                {"command": "/plan", "label": "plan", "description": "Duplicate should be ignored", "category": "Commands"},
+                {"command": "/compact", "label": "compact", "description": "Compact context", "category": "Commands"},
+                {"command": "/", "label": "", "description": "Invalid slash only"}
+              ]
+            }
+            """.trimIndent()
+        ) as BridgeEvent.SlashCommandsLoaded
+        assertEquals("id:abc", slash.conversationKey)
+        assertTrue(slash.ok)
+        assertEquals(2, slash.items.size)
+        assertEquals("/plan", slash.items[0].command)
+        assertEquals("plan", slash.items[0].label)
+        assertEquals("Switch to planning mode", slash.items[0].description)
+        assertEquals("Commands", slash.items[0].category)
+        assertEquals("/compact", slash.items[1].command)
+    }
+
+    @Test
+    fun encodeDraftAndSlashCommands_produceValidJson() {
+        val setDraft = JSONObject(ComposerBridgeProtocol.encodeSetDraft("Draft text", focus = true))
+        assertEquals("setDraft", setDraft.getString("type"))
+        assertEquals("Draft text", setDraft.getString("text"))
+        assertTrue(setDraft.getBoolean("focus"))
+
+        val getDraft = JSONObject(ComposerBridgeProtocol.encodeGetDraft())
+        assertEquals("getDraft", getDraft.getString("type"))
+
+        val getSlash = JSONObject(ComposerBridgeProtocol.encodeGetSlashCommands("pl"))
+        assertEquals("getSlashCommands", getSlash.getString("type"))
+        assertEquals("pl", getSlash.getString("query"))
+    }
+
+    @Test
+    fun findActiveSlashQuery_matchesValidTokensAndIgnoresUrlsOrPaths() {
+        assertEquals(
+            SlashQueryMatch(0, 1, ""),
+            ComposerBridgeProtocol.findActiveSlashQuery("/", 1)
+        )
+        assertEquals(
+            SlashQueryMatch(0, 5, "plan"),
+            ComposerBridgeProtocol.findActiveSlashQuery("/plan", 5)
+        )
+        assertEquals(
+            SlashQueryMatch(6, 9, "sk"),
+            ComposerBridgeProtocol.findActiveSlashQuery("hello /sk world", 9)
+        )
+        assertEquals(
+            SlashQueryMatch(4, 9, "test"),
+            ComposerBridgeProtocol.findActiveSlashQuery("foo\n/test", 9)
+        )
+
+        assertNull(ComposerBridgeProtocol.findActiveSlashQuery("https://example.com", 19))
+        assertNull(ComposerBridgeProtocol.findActiveSlashQuery("app/src/main", 12))
+        assertNull(ComposerBridgeProtocol.findActiveSlashQuery("/usr/bin", 8))
+        assertNull(ComposerBridgeProtocol.findActiveSlashQuery("/plan ", 6))
+        assertNull(ComposerBridgeProtocol.findActiveSlashQuery("/plan", 5, hasSelection = true))
+    }
+
+    @Test
+    fun filterSlashCommands_ranksExactThenPrefixThenSubstringThenDescription() {
+        val items = listOf(
+            SlashCommandOption("/explain", "explain", "Explain code"),
+            SlashCommandOption("/my-plan", "my-plan", "Custom workflow"),
+            SlashCommandOption("/plan", "plan", "Enter plan mode"),
+            SlashCommandOption("/planning", "planning", "Detailed planning"),
+            SlashCommandOption("/review", "review", "Create a plan review")
+        )
+
+        assertEquals(items, ComposerBridgeProtocol.filterSlashCommands(items, ""))
+
+        val filtered = ComposerBridgeProtocol.filterSlashCommands(items, "plan")
+        assertEquals(
+            listOf("/plan", "/planning", "/my-plan", "/review"),
+            filtered.map { it.command }
+        )
+    }
+
+    @Test
+    fun applySlashCommandSelection_insertsCommandAndUpdatesCursorCleanly() {
+        val (text1, cursor1) = ComposerBridgeProtocol.applySlashCommandSelection(
+            text = "/pl",
+            match = SlashQueryMatch(0, 3, "pl"),
+            command = "/plan"
+        )
+        assertEquals("/plan ", text1)
+        assertEquals(6, cursor1)
+
+        val (text2, cursor2) = ComposerBridgeProtocol.applySlashCommandSelection(
+            text = "please /sk now",
+            match = SlashQueryMatch(7, 10, "sk"),
+            command = "skill-one"
+        )
+        assertEquals("please /skill-one now", text2)
+        assertEquals(18, cursor2)
+    }
+
+    @Test
+    fun shouldConsumeUnconsumedDirectionalKey_consumesArrowsOnly() {
+        assertTrue(shouldConsumeUnconsumedDirectionalKey(Key.DirectionUp))
+        assertTrue(shouldConsumeUnconsumedDirectionalKey(Key.DirectionDown))
+        assertTrue(shouldConsumeUnconsumedDirectionalKey(Key.DirectionLeft))
+        assertTrue(shouldConsumeUnconsumedDirectionalKey(Key.DirectionRight))
+
+        assertFalse(shouldConsumeUnconsumedDirectionalKey(Key.Enter))
+        assertFalse(shouldConsumeUnconsumedDirectionalKey(Key.Escape))
+        assertFalse(shouldConsumeUnconsumedDirectionalKey(Key.Tab))
+        assertFalse(shouldConsumeUnconsumedDirectionalKey(Key.A))
     }
 }

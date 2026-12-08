@@ -36,7 +36,9 @@ class AntigravityWebBridge(
     private val onSendResult: (ok: Boolean, error: String?) -> Unit,
     private val onAttachResult: (ok: Boolean, fileNames: List<String>, error: String?) -> Unit = { _, _, _ -> },
     private val onRequestNativeFocus: () -> Unit = {},
-    private val onDownloadOutcome: (DownloadOutcome) -> Unit = {}
+    private val onDownloadOutcome: (DownloadOutcome) -> Unit = {},
+    private val onWebDraftChanged: (text: String, conversationKey: String, isSnapshot: Boolean) -> Unit = { _, _, _ -> },
+    private val onSlashCommandsLoaded: (conversationKey: String, items: List<SlashCommandOption>, ok: Boolean) -> Unit = { _, _, _ -> }
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val downloadExecutor = Executors.newSingleThreadExecutor()
@@ -238,6 +240,14 @@ class AntigravityWebBridge(
             is BridgeEvent.DownloadError -> {
                 postToMain { handleDownloadError(event.downloadId, event.error) }
             }
+
+            is BridgeEvent.WebDraftChanged -> {
+                postToMain { onWebDraftChanged(event.text, event.conversationKey, event.isSnapshot) }
+            }
+
+            is BridgeEvent.SlashCommandsLoaded -> {
+                postToMain { onSlashCommandsLoaded(event.conversationKey, event.items, event.ok) }
+            }
         }
     }
 
@@ -362,6 +372,18 @@ class AntigravityWebBridge(
 
     fun dispatchEscape() {
         broadcast(ComposerBridgeProtocol.encodeSimpleCommand("dispatchEscape"))
+    }
+
+    fun setDraft(text: String, focus: Boolean = false): Boolean {
+        return postToComposerFrame(ComposerBridgeProtocol.encodeSetDraft(text, focus))
+    }
+
+    fun requestDraft(): Boolean {
+        return postToComposerFrame(ComposerBridgeProtocol.encodeGetDraft())
+    }
+
+    fun requestSlashCommands(query: String = ""): Boolean {
+        return postToComposerFrame(ComposerBridgeProtocol.encodeGetSlashCommands(query))
     }
 
     fun isRecentlyExportedUrl(url: String): Boolean {

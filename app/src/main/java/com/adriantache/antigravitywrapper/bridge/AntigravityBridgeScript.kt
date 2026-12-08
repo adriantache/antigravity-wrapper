@@ -41,7 +41,12 @@ object AntigravityBridgeScript {
   var lastKnownHref = window.location.href;
   var isSending = false;
   var isScrapingOverlay = false;
+  var isSyncingDraft = false;
   var suppressNativeFocusUntil = 0;
+  var lastReportedWebDraft = null;
+  var lastReportedWebDraftKey = '';
+  var draftReportTimer = null;
+  var knownSlashCommands = {};
   var pendingAttachBatches = {};
 
   function beginOverlayScrape() {
@@ -342,18 +347,30 @@ object AntigravityBridgeScript {
       '}'
     );
 
-    // Hide menu/dialog/drawer popover invisibly during programmatic option scraping
+    // Hide menu/dialog/drawer/typeahead popover invisibly during programmatic scraping
     css.push(
       'body.agy-scraping-menu [role="menu"],' +
       'body.agy-scraping-menu [role="listbox"],' +
       'body.agy-scraping-menu [role="dialog"],' +
       'body.agy-scraping-menu [aria-modal="true"],' +
       'body.agy-scraping-menu .agy-overlay,' +
+      'body.agy-scraping-menu [id*="typeahead"],' +
+      'body.agy-scraping-menu [class*="typeahead"],' +
+      'body.agy-scraping-menu [data-testid*="typeahead"],' +
+      'body.agy-scraping-menu [data-testid*="slash"],' +
       'body.agy-scraping-menu [data-agy-scraped-portal="true"] {' +
       '  opacity: 0 !important;' +
       '  pointer-events: none !important;' +
       '  transition: none !important;' +
       '  animation: none !important;' +
+      '}' +
+      'body.agy-native-composer-active.agy-scraping-slash [data-testid="agent-input-box"] .surface-composer-card,' +
+      'body.agy-native-composer-active.agy-scraping-slash [id="antigravity.agentSidePanelInputBox"] .surface-composer-card {' +
+      '  height: auto !important;' +
+      '  max-height: 120px !important;' +
+      '  clip-path: none !important;' +
+      '  contain: none !important;' +
+      '  overflow: visible !important;' +
       '}'
     );
 
@@ -614,7 +631,7 @@ object AntigravityBridgeScript {
   //    b) Hand off auto-focus on the hidden Lexical editor (e.g. on "+ New Conversation") to native TextField
   var lastNativeFocusRequestAt = 0;
   function handOffHiddenLexicalFocus(target) {
-    if (!config.nativeComposerEnabled || isSending) return;
+    if (!config.nativeComposerEnabled || isSending || isSyncingDraft) return;
     if (!target || typeof target.closest !== 'function') return;
     var editor = target.closest('[data-lexical-editor="true"]');
     if (!editor) return;
@@ -656,7 +673,12 @@ object AntigravityBridgeScript {
       try { composerObserver.disconnect(); } catch (e) {}
     }
     observedComposerRoot = root;
-    composerObserver = new MutationObserver(scheduleStateReport);
+    composerObserver = new MutationObserver(function() {
+      scheduleStateReport();
+      if (!config.nativeComposerEnabled && !isSyncingDraft) {
+        scheduleWebDraftReport();
+      }
+    });
     composerObserver.observe(root, {
       childList: true,
       subtree: true,
@@ -872,10 +894,93 @@ object AntigravityBridgeScript {
     }
   }
 
-  // 7. Lexical text insertion & send
+  // 7. Lexical text reading, draft sync, slash menu scraping & send
   function isSendButtonEnabled() {
     var sendBtn = findSendButton();
     return !!(sendBtn && !sendBtn.disabled && sendBtn.getAttribute('aria-disabled') !== 'true');
+  }
+
+  function readEditorText(editor) {
+    if (!editor) return '';
+
+    function extractInlineText(node, parentBlock) {
+      if (!node) return '';
+      if (node.nodeType === 3) return node.nodeValue || '';
+      if (node.nodeType !== 1) return '';
+      var tag = (node.tagName || '').toUpperCase();
+      if (tag === 'BR') {
+        if (parentBlock && node === parentBlock.lastChild) {
+          return '';
+        }
+        return '\n';
+      }
+      var out = '';
+      var children = node.childNodes;
+      for (var i = 0; i < children.length; i++) {
+        out += extractInlineText(children[i], parentBlock);
+      }
+      return out;
+    }
+
+    var raw = '';
+    var blockTags = { P: true, DIV: true, LI: true, BLOCKQUOTE: true, PRE: true };
+    var topChildren = editor.children;
+    var hasBlockChildren = false;
+    if (topChildren && topChildren.length > 0) {
+      for (var c = 0; c < topChildren.length; c++) {
+        if (blockTags[(topChildren[c].tagName || '').toUpperCase()]) {
+          hasBlockChildren = true;
+          break;
+        }
+      }
+    }
+
+    if (hasBlockChildren) {
+      var blocks = [];
+      for (var b = 0; b < topChildren.length; b++) {
+        blocks.push(extractInlineText(topChildren[b], topChildren[b]));
+      }
+      raw = blocks.join('\n');
+    } else {
+      raw = editor.innerText || editor.textContent || '';
+    }
+
+    var normalized = raw
+      .replace(/\r\n/g, '\n')
+      .replace(/[\u200B\uFEFF]/g, '')
+      .replace(/\u00A0/g, ' ');
+    if (normalized.trim().length === 0) return '';
+    return normalized;
+  }
+
+  function hasEditorContent(editor) {
+    if (!editor) return false;
+    if (readEditorText(editor).length > 0) return true;
+    return !!editor.querySelector('[data-lexical-decorator="true"], [contenteditable="false"]');
+  }
+
+  function reportWebDraft(force) {
+    if (!force && (config.nativeComposerEnabled || isSending || isSyncingDraft || isScrapingOverlay)) return;
+    var editor = findEditor();
+    var hasComposer = isComposerActuallyVisible();
+    var key = computeConversationKey(hasComposer);
+    var text = editor ? readEditorText(editor) : '';
+    if (!force && key === lastReportedWebDraftKey && text === lastReportedWebDraft) return;
+    lastReportedWebDraftKey = key;
+    lastReportedWebDraft = text;
+    postToNative({
+      type: force ? 'webDraftSnapshot' : 'webDraftChanged',
+      conversationKey: key,
+      text: text
+    });
+  }
+
+  function scheduleWebDraftReport() {
+    if (draftReportTimer) clearTimeout(draftReportTimer);
+    draftReportTimer = setTimeout(function() {
+      draftReportTimer = null;
+      reportWebDraft(false);
+    }, 120);
   }
 
   function selectAllInEditor(editor) {
@@ -890,9 +995,22 @@ object AntigravityBridgeScript {
     try { document.dispatchEvent(new Event('selectionchange')); } catch (e) {}
   }
 
+  function collapseSelectionToEnd(editor) {
+    editor.focus({ preventScroll: true });
+    var sel = window.getSelection();
+    if (sel) {
+      var range = document.createRange();
+      range.selectNodeContents(editor);
+      range.collapse(false);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    }
+    try { document.dispatchEvent(new Event('selectionchange')); } catch (e) {}
+  }
+
   async function clearLexicalEditor(editor) {
     for (var attempt = 0; attempt < 3; attempt++) {
-      if ((editor.innerText || '').trim().length === 0) return;
+      if (!hasEditorContent(editor)) return;
       selectAllInEditor(editor);
       await sleep(20);
       try {
@@ -902,11 +1020,377 @@ object AntigravityBridgeScript {
           inputType: 'deleteContentBackward'
         }));
       } catch (e) {}
-      if ((editor.innerText || '').trim().length > 0) {
+      if (hasEditorContent(editor)) {
         try { document.execCommand('delete', false); } catch (e) {}
       }
       await sleep(25);
     }
+  }
+
+  async function insertTextIntoEditor(editor, text, preferTyping) {
+    if (!editor || !text) return;
+    if (preferTyping) {
+      var before = readEditorText(editor);
+      try {
+        document.execCommand('insertText', false, text);
+        await sleep(45);
+      } catch (e) {}
+      if (readEditorText(editor) === before) {
+        try {
+          editor.dispatchEvent(new InputEvent('beforeinput', {
+            bubbles: true,
+            cancelable: true,
+            inputType: 'insertText',
+            data: text
+          }));
+          await sleep(45);
+        } catch (e) {}
+      }
+      collapseSelectionToEnd(editor);
+      return;
+    }
+
+    var beforePaste = readEditorText(editor);
+    try {
+      var dt = new DataTransfer();
+      dt.setData('text/plain', text);
+      var pasteEvent = new ClipboardEvent('paste', {
+        bubbles: true,
+        cancelable: true,
+        clipboardData: dt
+      });
+      editor.dispatchEvent(pasteEvent);
+      await sleep(60);
+    } catch (e) {}
+
+    if (readEditorText(editor) === beforePaste) {
+      try {
+        editor.dispatchEvent(new InputEvent('beforeinput', {
+          bubbles: true,
+          cancelable: true,
+          inputType: 'insertText',
+          data: text
+        }));
+        await sleep(60);
+      } catch (e) {}
+    }
+
+    if (readEditorText(editor) === beforePaste) {
+      try {
+        document.execCommand('insertText', false, text);
+        editor.dispatchEvent(new Event('input', { bubbles: true }));
+        await sleep(60);
+      } catch (e) {}
+    }
+  }
+
+  async function setLexicalDraft(text, shouldFocus) {
+    if (isSending) return;
+    var editor = findEditor();
+    if (!editor) return;
+    isSyncingDraft = true;
+    try {
+      var target = typeof text === 'string' ? text : '';
+      if (readEditorText(editor) !== target) {
+        await clearLexicalEditor(editor);
+        if (target.length > 0) {
+          selectAllInEditor(editor);
+          await sleep(25);
+          await insertTextIntoEditor(editor, target, false);
+        }
+      }
+      lastReportedWebDraft = readEditorText(editor);
+      lastReportedWebDraftKey = computeConversationKey(isComposerActuallyVisible());
+      if (shouldFocus) {
+        collapseSelectionToEnd(editor);
+      } else {
+        suppressNativeFocusUntil = Date.now() + 600;
+        try { editor.blur(); } catch (e) {}
+      }
+    } finally {
+      isSyncingDraft = false;
+    }
+  }
+
+  function findSlashMenuContainers(beforeSet, editor) {
+    var composerRoot = findComposerRoot();
+    var containers = [];
+    var seen = new Set();
+
+    function addContainer(el) {
+      if (!el || !document.contains(el) || seen.has(el)) return;
+      if (el === editor || el === composerRoot || (composerRoot && el.contains(composerRoot) && el !== document.body)) {
+        return;
+      }
+      seen.add(el);
+      containers.push(el);
+    }
+
+    if (editor) {
+      var idsAttr = [
+        editor.getAttribute('aria-controls') || '',
+        editor.getAttribute('aria-owns') || ''
+      ].join(' ').trim();
+      if (idsAttr) {
+        idsAttr.split(/\s+/).forEach(function(id) {
+          if (id) addContainer(document.getElementById(id));
+        });
+      }
+    }
+
+    var newPortals = findNewBodyPortals(beforeSet);
+    newPortals.forEach(function(p) { p.setAttribute('data-agy-scraped-portal', 'true'); });
+    for (var i = newPortals.length - 1; i >= 0; i--) {
+      addContainer(newPortals[i]);
+    }
+
+    var selectors = '[role="listbox"], [id*="typeahead"], [class*="typeahead"], [data-testid*="typeahead"], [data-testid*="slash"], [role="menu"], .agy-overlay';
+    var matched = Array.prototype.slice.call(document.querySelectorAll(selectors));
+    for (var j = matched.length - 1; j >= 0; j--) {
+      addContainer(matched[j]);
+    }
+    return containers;
+  }
+
+  function extractSlashEntriesFromContainer(container) {
+    if (!container) return [];
+    var candidates = Array.prototype.slice.call(
+      container.querySelectorAll('[role="option"], [role="menuitem"], .agy-overlay-item')
+    );
+    if (candidates.length === 0) {
+      candidates = Array.prototype.slice.call(
+        container.querySelectorAll('li, button, [role="button"]')
+      );
+    }
+    if (candidates.length === 0) return [];
+
+    var filtered = [];
+    for (var i = 0; i < candidates.length; i++) {
+      var el = candidates[i];
+      var isNested = false;
+      for (var j = 0; j < candidates.length; j++) {
+        if (i !== j && candidates[j].contains(el)) {
+          isNested = true;
+          break;
+        }
+      }
+      if (!isNested) filtered.push(el);
+    }
+
+    var entries = [];
+    var seenCmds = {};
+    var ignoreLabels = /^(close|dismiss|back|cancel|no results|no commands|no matches|loading)$/i;
+    var headerWords = /^(skills?|commands?|workflows?|agents?|tools?|mcp|prompts?)$/i;
+
+    function detectCategory(el) {
+      var cur = el.previousElementSibling;
+      while (cur) {
+        var role = cur.getAttribute('role') || '';
+        if (role === 'option' || role === 'menuitem') break;
+        var txt = (cur.innerText || cur.textContent || '').trim().replace(/\s+/g, ' ');
+        if (txt && txt.length <= 32 && headerWords.test(txt)) {
+          return txt;
+        }
+        cur = cur.previousElementSibling;
+      }
+      var parent = el.parentElement;
+      if (parent && parent !== container) {
+        var heading = parent.querySelector('h1, h2, h3, h4, [role="presentation"], [data-testid*="header"]');
+        if (heading && !heading.contains(el)) {
+          var hTxt = (heading.innerText || heading.textContent || '').trim().replace(/\s+/g, ' ');
+          if (hTxt && hTxt.length <= 32 && headerWords.test(hTxt)) return hTxt;
+        }
+      }
+      return '';
+    }
+
+    for (var k = 0; k < filtered.length; k++) {
+      var item = filtered[k];
+      var raw = (item.innerText || item.textContent || '').trim();
+      if (!raw) continue;
+      var lines = raw.split('\n').map(function(s) { return s.trim(); }).filter(Boolean);
+      if (lines.length === 0) continue;
+
+      if (lines.length === 1) {
+        var leafParts = [];
+        var leaves = item.querySelectorAll('span, div, p, code');
+        for (var l = 0; l < leaves.length; l++) {
+          if (leaves[l].children.length === 0) {
+            var lt = (leaves[l].innerText || leaves[l].textContent || '').trim();
+            if (lt) leafParts.push(lt);
+          }
+        }
+        if (leafParts.length >= 2) {
+          lines = [leafParts[0], leafParts.slice(1).join(' ')];
+        }
+      }
+
+      var firstLine = lines[0].replace(/\s+/g, ' ').trim();
+      if (!firstLine || ignoreLabels.test(firstLine)) continue;
+      if (headerWords.test(firstLine) && lines.length === 1 && !item.matches('button, [role="option"], [role="menuitem"]')) {
+        continue;
+      }
+
+      var command = '';
+      var label = '';
+      var description = '';
+      if (firstLine.charAt(0) === '/') {
+        var spaceIdx = firstLine.search(/\s/);
+        if (spaceIdx > 1) {
+          command = firstLine.slice(0, spaceIdx);
+          var restFirst = firstLine.slice(spaceIdx + 1).trim();
+          description = [restFirst].concat(lines.slice(1)).filter(Boolean).join(' ').trim();
+        } else {
+          command = firstLine;
+          description = lines.slice(1).join(' ').trim();
+        }
+        label = command.slice(1);
+      } else {
+        var firstTok = firstLine.split(/\s+/)[0];
+        if (!/^[a-zA-Z0-9][a-zA-Z0-9._:-]*$/.test(firstTok)) continue;
+        command = '/' + firstTok;
+        label = firstTok;
+        var remainder = firstLine.slice(firstTok.length).trim();
+        description = [remainder].concat(lines.slice(1)).filter(Boolean).join(' ').trim();
+      }
+
+      if (!command || command.length <= 1) continue;
+      var dedupe = command.toLowerCase();
+      if (seenCmds[dedupe]) continue;
+      seenCmds[dedupe] = true;
+
+      entries.push({
+        el: item,
+        command: command,
+        label: label,
+        description: description,
+        category: detectCategory(item)
+      });
+    }
+    return entries;
+  }
+
+  async function waitForSlashMenuItems(timeoutMs, beforeSet, editor) {
+    var deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      var containers = findSlashMenuContainers(beforeSet, editor);
+      for (var i = 0; i < containers.length; i++) {
+        var entries = extractSlashEntriesFromContainer(containers[i]);
+        if (entries.length > 0) {
+          await sleep(40);
+          var settled = extractSlashEntriesFromContainer(containers[i]);
+          return {
+            container: containers[i],
+            entries: settled.length >= entries.length ? settled : entries
+          };
+        }
+      }
+      await sleep(30);
+    }
+    return null;
+  }
+
+  async function scrapeSlashCommands(query) {
+    var editor = findEditor();
+    var hasComposer = isComposerActuallyVisible();
+    var convKey = computeConversationKey(hasComposer);
+    if (isSending || !editor) {
+      postToNative({ type: 'slashCommandsList', conversationKey: convKey, items: [], ok: false });
+      return;
+    }
+
+    var body = document.body;
+    var beforeSet = snapshotBodyChildren();
+    var previousText = readEditorText(editor);
+    beginOverlayScrape();
+    isSyncingDraft = true;
+    if (body) {
+      body.classList.add('agy-scraping-menu');
+      body.classList.add('agy-scraping-slash');
+    }
+
+    try {
+      if (hasEditorContent(editor)) {
+        await clearLexicalEditor(editor);
+      }
+      collapseSelectionToEnd(editor);
+      await sleep(25);
+
+      var triggerText = '/' + (query || '');
+      await insertTextIntoEditor(editor, triggerText, true);
+
+      var found = await waitForSlashMenuItems(850, beforeSet, editor);
+      var serialized = [];
+      if (found && found.entries.length > 0) {
+        found.entries.forEach(function(entry) {
+          knownSlashCommands[entry.command.toLowerCase()] = true;
+          serialized.push({
+            command: entry.command,
+            label: entry.label,
+            description: entry.description || '',
+            category: entry.category || ''
+          });
+        });
+      }
+
+      var escOpts = {
+        key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true
+      };
+      try { editor.dispatchEvent(new KeyboardEvent('keydown', escOpts)); } catch (e) {}
+      try { document.dispatchEvent(new KeyboardEvent('keydown', escOpts)); } catch (e) {}
+      await sleep(40);
+
+      await clearLexicalEditor(editor);
+      if (previousText.length > 0) {
+        selectAllInEditor(editor);
+        await sleep(20);
+        await insertTextIntoEditor(editor, previousText, false);
+      }
+      try { editor.blur(); } catch (e) {}
+
+      postToNative({
+        type: 'slashCommandsList',
+        conversationKey: convKey,
+        items: serialized,
+        ok: serialized.length > 0
+      });
+    } finally {
+      findNewBodyPortals(beforeSet).forEach(function(p) {
+        p.removeAttribute('data-agy-scraped-portal');
+      });
+      if (body) {
+        body.classList.remove('agy-scraping-menu');
+        body.classList.remove('agy-scraping-slash');
+      }
+      isSyncingDraft = false;
+      endOverlayScrape();
+    }
+  }
+
+  function splitSlashSegments(text) {
+    var segments = [];
+    var regex = /(^|\s)(\/[a-zA-Z0-9][a-zA-Z0-9._:-]*)(?=\s|$)/g;
+    var lastIdx = 0;
+    var match;
+    while ((match = regex.exec(text)) !== null) {
+      var fullStart = match.index;
+      var leadingWs = match[1] || '';
+      var token = match[2];
+      var tokenStart = fullStart + leadingWs.length;
+      if (tokenStart > lastIdx) {
+        segments.push({ type: 'text', value: text.slice(lastIdx, tokenStart) });
+      }
+      segments.push({
+        type: 'slash',
+        value: token,
+        isLeading: tokenStart === 0
+      });
+      lastIdx = tokenStart + token.length;
+    }
+    if (lastIdx < text.length) {
+      segments.push({ type: 'text', value: text.slice(lastIdx) });
+    }
+    return segments;
   }
 
   async function sendToLexical(text) {
@@ -914,69 +1398,128 @@ object AntigravityBridgeScript {
     var editor = findEditor();
     if (!editor) return { ok: false, error: 'Message input not found on page' };
 
+    var body = document.body;
+    var sent = false;
     isSending = true;
     try {
-      var trimmedText = (text || '').trim();
+      var rawText = text || '';
+      var trimmedText = rawText.trim();
       var hasText = trimmedText.length > 0;
       if (hasText) {
-        selectAllInEditor(editor);
-        await sleep(30);
+        var segments = splitSlashSegments(rawText);
+        var resolvableCount = 0;
+        var hasResolvableSlash = false;
+        segments.forEach(function(seg) {
+          if (seg.type === 'slash' && (seg.isLeading || !!knownSlashCommands[seg.value.toLowerCase()])) {
+            if (resolvableCount < 5) {
+              seg.shouldResolve = true;
+              resolvableCount++;
+              hasResolvableSlash = true;
+            }
+          }
+        });
 
-        var existingText = (editor.innerText || '').trim();
-        var alreadyReady = existingText === trimmedText && isSendButtonEnabled();
+        var nonWsSegments = segments.filter(function(s) {
+          return s.type === 'slash' || (s.value && s.value.trim().length > 0);
+        });
+        var hadOnlySingleSlash = nonWsSegments.length === 1 && nonWsSegments[0].type === 'slash' && !!nonWsSegments[0].shouldResolve;
 
-        if (!alreadyReady) {
-          if (existingText.length > 0) {
-            await clearLexicalEditor(editor);
+        if (hasResolvableSlash) {
+          await clearLexicalEditor(editor);
+          if (body) {
+            body.classList.add('agy-scraping-menu');
+            body.classList.add('agy-scraping-slash');
+          }
+          var slashBeforeSet = snapshotBodyChildren();
+          try {
+            for (var s = 0; s < segments.length; s++) {
+              var seg = segments[s];
+              if (seg.type !== 'slash' || !seg.shouldResolve) {
+                collapseSelectionToEnd(editor);
+                await sleep(20);
+                await insertTextIntoEditor(editor, seg.value, false);
+                continue;
+              }
+
+              var tok = seg.value;
+              var segBeforeSet = snapshotBodyChildren();
+              collapseSelectionToEnd(editor);
+              await sleep(20);
+              await insertTextIntoEditor(editor, tok, true);
+
+              var foundMenu = await waitForSlashMenuItems(450, segBeforeSet, editor);
+              if (!foundMenu && tok.length > 1 && readEditorText(editor).trim() === tok) {
+                await clearLexicalEditor(editor);
+                collapseSelectionToEnd(editor);
+                await sleep(20);
+                await insertTextIntoEditor(editor, '/', true);
+                await sleep(150);
+                await insertTextIntoEditor(editor, tok.slice(1), true);
+                foundMenu = await waitForSlashMenuItems(300, segBeforeSet, editor);
+              }
+
+              var matchedEntry = null;
+              if (foundMenu && foundMenu.entries.length > 0) {
+                var tokLower = tok.toLowerCase();
+                var labelLower = tok.slice(1).toLowerCase();
+                matchedEntry = foundMenu.entries.find(function(e) {
+                  return e.command.toLowerCase() === tokLower || e.label.toLowerCase() === labelLower;
+                });
+              }
+
+              if (matchedEntry && matchedEntry.el) {
+                clickElementSafely(matchedEntry.el);
+                await sleep(120);
+                if (hadOnlySingleSlash && !hasEditorContent(editor)) {
+                  try { editor.blur(); } catch (e) {}
+                  sent = true;
+                  lastReportedWebDraft = '';
+                  setTimeout(function() { reportComposerState(true); }, 150);
+                  return { ok: true };
+                }
+              } else {
+                var esc = {
+                  key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true
+                };
+                try { editor.dispatchEvent(new KeyboardEvent('keydown', esc)); } catch (e) {}
+                try { document.dispatchEvent(new KeyboardEvent('keydown', esc)); } catch (e) {}
+                await sleep(30);
+              }
+            }
+          } finally {
+            findNewBodyPortals(slashBeforeSet).forEach(function(p) {
+              p.removeAttribute('data-agy-scraped-portal');
+            });
+            if (body) {
+              body.classList.remove('agy-scraping-menu');
+              body.classList.remove('agy-scraping-slash');
+            }
           }
 
+          if (!hasEditorContent(editor)) {
+            selectAllInEditor(editor);
+            await sleep(20);
+            await insertTextIntoEditor(editor, rawText, false);
+          }
+        } else {
           selectAllInEditor(editor);
-          await sleep(25);
+          await sleep(30);
 
-          // Strategy A: Synthetic paste (Lexical's PASTE_COMMAND handles multiline text cleanly)
-          try {
-            var dt = new DataTransfer();
-            dt.setData('text/plain', text);
-            var pasteEvent = new ClipboardEvent('paste', {
-              bubbles: true,
-              cancelable: true,
-              clipboardData: dt
-            });
-            editor.dispatchEvent(pasteEvent);
-            await sleep(60);
-          } catch (e) {}
+          var existingText = readEditorText(editor).trim();
+          var alreadyReady = existingText === trimmedText && isSendButtonEnabled();
 
-          // Strategy B: beforeinput insertText (Lexical's native text input handler)
-          if (!isSendButtonEnabled()) {
-            if ((editor.innerText || '').trim().length > 0 && (editor.innerText || '').trim() !== trimmedText) {
+          if (!alreadyReady) {
+            if (hasEditorContent(editor)) {
               await clearLexicalEditor(editor);
             }
-            selectAllInEditor(editor);
-            await sleep(20);
-            try {
-              editor.dispatchEvent(new InputEvent('beforeinput', {
-                bubbles: true,
-                cancelable: true,
-                inputType: 'insertText',
-                data: text
-              }));
-              await sleep(60);
-            } catch (e) {}
-          }
 
-          // Strategy C: execCommand('insertText') fallback
-          if (!isSendButtonEnabled() && (editor.innerText || '').trim().length === 0) {
             selectAllInEditor(editor);
-            await sleep(20);
-            try {
-              document.execCommand('insertText', false, text);
-              editor.dispatchEvent(new Event('input', { bubbles: true }));
-              await sleep(60);
-            } catch (e) {}
+            await sleep(25);
+            await insertTextIntoEditor(editor, rawText, false);
           }
         }
 
-        if ((editor.innerText || '').trim().length === 0) {
+        if (!hasEditorContent(editor)) {
           try { editor.blur(); } catch (e) {}
           return { ok: false, error: 'Could not insert text into web composer' };
         }
@@ -984,7 +1527,6 @@ object AntigravityBridgeScript {
 
       // Wait for Send button to become enabled, then click
       var deadline = Date.now() + 1200;
-      var sent = false;
       while (Date.now() < deadline) {
         var sendBtn = findSendButton();
         if (sendBtn && !sendBtn.disabled && sendBtn.getAttribute('aria-disabled') !== 'true') {
@@ -1007,13 +1549,20 @@ object AntigravityBridgeScript {
           cancelable: true
         }));
         await sleep(100);
-        sent = (editor.innerText || '').trim().length === 0;
+        sent = !hasEditorContent(editor);
       }
 
       try { editor.blur(); } catch (e) {}
+      if (sent) {
+        lastReportedWebDraft = '';
+      }
       setTimeout(function() { reportComposerState(true); }, 150);
       return sent ? { ok: true } : { ok: false, error: 'Send button did not activate' };
     } finally {
+      if (body) {
+        body.classList.remove('agy-scraping-menu');
+        body.classList.remove('agy-scraping-slash');
+      }
       isSending = false;
     }
   }
@@ -2138,6 +2687,18 @@ object AntigravityBridgeScript {
         ensureStyles();
         reportComposerState(true);
         break;
+
+      case 'setDraft':
+        setLexicalDraft(cmd.text || '', !!cmd.focus);
+        break;
+
+      case 'getDraft':
+        reportWebDraft(true);
+        break;
+
+      case 'getSlashCommands':
+        scrapeSlashCommands(cmd.query || '');
+        break;
     }
   }
 
@@ -2175,6 +2736,16 @@ object AntigravityBridgeScript {
     }, true);
     document.addEventListener('click', function(e) {
       if (e && e.isTrusted) scheduleNavigationCheck();
+    }, true);
+    document.addEventListener('input', function(e) {
+      if (!config.nativeComposerEnabled && !isSyncingDraft && e.target && e.target.closest && e.target.closest('[data-lexical-editor="true"]')) {
+        scheduleWebDraftReport();
+      }
+    }, true);
+    document.addEventListener('keyup', function(e) {
+      if (!config.nativeComposerEnabled && !isSyncingDraft && e.target && e.target.closest && e.target.closest('[data-lexical-editor="true"]')) {
+        scheduleWebDraftReport();
+      }
     }, true);
     window.addEventListener('resize', scheduleStateReport);
     window.addEventListener('popstate', scheduleNavigationCheck);

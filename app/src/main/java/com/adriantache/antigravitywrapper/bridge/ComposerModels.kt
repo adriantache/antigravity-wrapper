@@ -42,6 +42,19 @@ data class UsageSection(
     val items: List<UsageQuotaItem>
 )
 
+data class SlashCommandOption(
+    val command: String,
+    val label: String,
+    val description: String = "",
+    val category: String = ""
+)
+
+data class SlashQueryMatch(
+    val startIndex: Int,
+    val endIndex: Int,
+    val query: String
+)
+
 data class BridgeConfig(
     val nativeComposerEnabled: Boolean,
     val showVoiceButton: Boolean,
@@ -98,6 +111,16 @@ sealed class BridgeEvent {
     data class DownloadChunk(val downloadId: String, val data: String) : BridgeEvent()
     data class DownloadCommit(val downloadId: String) : BridgeEvent()
     data class DownloadError(val downloadId: String, val error: String) : BridgeEvent()
+    data class WebDraftChanged(
+        val text: String,
+        val conversationKey: String = "",
+        val isSnapshot: Boolean = false
+    ) : BridgeEvent()
+    data class SlashCommandsLoaded(
+        val conversationKey: String = "",
+        val items: List<SlashCommandOption>,
+        val ok: Boolean = true
+    ) : BridgeEvent()
 }
 
 object ComposerBridgeProtocol {
@@ -270,6 +293,54 @@ object ComposerBridgeProtocol {
                     )
                 }
 
+                "webDraftChanged" -> BridgeEvent.WebDraftChanged(
+                    text = json.optString("text", ""),
+                    conversationKey = normalizeSingleLine(json.optString("conversationKey", "")),
+                    isSnapshot = false
+                )
+
+                "webDraftSnapshot" -> BridgeEvent.WebDraftChanged(
+                    text = json.optString("text", ""),
+                    conversationKey = normalizeSingleLine(json.optString("conversationKey", "")),
+                    isSnapshot = true
+                )
+
+                "slashCommandsList" -> {
+                    val arr = json.optJSONArray("items") ?: JSONArray()
+                    val seen = HashSet<String>()
+                    val parsed = buildList {
+                        for (i in 0 until arr.length()) {
+                            val item = arr.optJSONObject(i) ?: continue
+                            val rawCmd = normalizeSingleLine(item.optString("command", ""))
+                            val rawLabel = normalizeSingleLine(item.optString("label", ""))
+                            val combined = rawCmd.ifEmpty { rawLabel }.trim()
+                            if (combined.isEmpty()) continue
+                            val normalizedCmd = if (combined.startsWith("/")) {
+                                "/" + combined.drop(1).trimStart()
+                            } else {
+                                "/$combined"
+                            }
+                            if (normalizedCmd.length <= 1) continue
+                            val dedupeKey = normalizedCmd.lowercase()
+                            if (!seen.add(dedupeKey)) continue
+                            val label = rawLabel.ifEmpty { normalizedCmd.removePrefix("/") }
+                            add(
+                                SlashCommandOption(
+                                    command = normalizedCmd,
+                                    label = label,
+                                    description = normalizeSingleLine(item.optString("description", "")),
+                                    category = normalizeSingleLine(item.optString("category", ""))
+                                )
+                            )
+                        }
+                    }
+                    BridgeEvent.SlashCommandsLoaded(
+                        conversationKey = normalizeSingleLine(json.optString("conversationKey", "")),
+                        items = parsed,
+                        ok = json.optBoolean("ok", true)
+                    )
+                }
+
                 else -> null
             }
         } catch (_: Exception) {
@@ -392,6 +463,90 @@ object ComposerBridgeProtocol {
         put("fileName", fileName)
         put("mimeType", mimeType)
     }.toString()
+
+    fun encodeSetDraft(text: String, focus: Boolean = false): String = JSONObject().apply {
+        put("type", "setDraft")
+        put("text", text)
+        put("focus", focus)
+    }.toString()
+
+    fun encodeGetDraft(): String = JSONObject().apply {
+        put("type", "getDraft")
+    }.toString()
+
+    fun encodeGetSlashCommands(query: String = ""): String = JSONObject().apply {
+        put("type", "getSlashCommands")
+        put("query", query)
+    }.toString()
+
+    fun findActiveSlashQuery(
+        text: String,
+        cursorIndex: Int,
+        hasSelection: Boolean = false
+    ): SlashQueryMatch? {
+        if (hasSelection || cursorIndex <= 0 || cursorIndex > text.length) return null
+        var i = cursorIndex
+        while (i > 0 && !text[i - 1].isWhitespace()) {
+            i--
+        }
+        val tokenStart = i
+        if (tokenStart >= cursorIndex || text[tokenStart] != '/') return null
+        if (tokenStart > 0 && !text[tokenStart - 1].isWhitespace()) return null
+        val query = text.substring(tokenStart + 1, cursorIndex)
+        if (query.contains('/')) return null
+        return SlashQueryMatch(
+            startIndex = tokenStart,
+            endIndex = cursorIndex,
+            query = query
+        )
+    }
+
+    fun filterSlashCommands(
+        commands: List<SlashCommandOption>,
+        query: String
+    ): List<SlashCommandOption> {
+        val q = query.trim().lowercase()
+        if (q.isEmpty()) return commands
+        val slashQ = "/$q"
+        return commands
+            .filter { item ->
+                item.command.lowercase().contains(q) ||
+                    item.label.lowercase().contains(q) ||
+                    item.description.lowercase().contains(q) ||
+                    item.category.lowercase().contains(q)
+            }
+            .sortedBy { item ->
+                val labelLower = item.label.lowercase()
+                val cmdLower = item.command.lowercase()
+                when {
+                    labelLower == q || cmdLower == slashQ -> 0
+                    labelLower.startsWith(q) || cmdLower.startsWith(slashQ) -> 1
+                    labelLower.contains(q) || cmdLower.contains(q) -> 2
+                    else -> 3
+                }
+            }
+    }
+
+    fun applySlashCommandSelection(
+        text: String,
+        match: SlashQueryMatch,
+        command: String
+    ): Pair<String, Int> {
+        val trimmed = command.trim()
+        val cmd = if (trimmed.startsWith("/")) trimmed else "/$trimmed"
+        val before = text.substring(0, match.startIndex)
+        val after = text.substring(match.endIndex)
+        return if (after.startsWith(" ")) {
+            val updated = before + cmd + after
+            val newCursor = before.length + cmd.length + 1
+            updated to newCursor
+        } else {
+            val inserted = "$cmd "
+            val updated = before + inserted + after
+            val newCursor = before.length + inserted.length
+            updated to newCursor
+        }
+    }
 
     /**
      * Filters usage sections down to the quota group relevant to the currently selected model
