@@ -125,6 +125,32 @@ internal fun shouldConsumeUnconsumedDirectionalKey(key: Key): Boolean =
         key == Key.DirectionLeft ||
         key == Key.DirectionRight
 
+internal fun isDirectionalKeyCode(keyCode: Int): Boolean =
+    keyCode == android.view.KeyEvent.KEYCODE_DPAD_UP ||
+        keyCode == android.view.KeyEvent.KEYCODE_DPAD_DOWN ||
+        keyCode == android.view.KeyEvent.KEYCODE_DPAD_LEFT ||
+        keyCode == android.view.KeyEvent.KEYCODE_DPAD_RIGHT
+
+/**
+ * Compose Foundation's internal `interceptDPadAndMoveFocus` checks
+ * `event.source == InputDevice.SOURCE_KEYBOARD` (exact equality == 257) in `onPreviewKeyEvent`.
+ * Physical Bluetooth/USB/book-cover keyboards and soft keyboards often emit arrow keys with
+ * composite or D-pad sources (e.g. `SOURCE_KEYBOARD or SOURCE_DPAD` = 0x301, or `SOURCE_UNKNOWN` = 0),
+ * causing `CoreTextField` to call `focusManager.moveFocus(FocusDirection.Right)` instead of moving
+ * the text cursor — which in Compose UI 1.13+ triggers `moveFocusInChildrenViewFocusFix` into the
+ * sibling `AndroidView(WebView)` *before* `FocusProperties.Cancel` is checked.
+ *
+ * Normalizing directional key events to `InputDevice.SOURCE_KEYBOARD` lets `BasicTextField` move
+ * the text cursor normally while keeping focus locked inside the native input.
+ */
+internal fun normalizeDirectionalKeyEventSource(nativeEvent: android.view.KeyEvent) {
+    if (isDirectionalKeyCode(nativeEvent.keyCode) &&
+        nativeEvent.source != InputDevice.SOURCE_KEYBOARD
+    ) {
+        nativeEvent.source = InputDevice.SOURCE_KEYBOARD
+    }
+}
+
 private fun isHardwareKeyboardEvent(nativeEvent: android.view.KeyEvent): Boolean {
     if (nativeEvent.deviceId <= 0) return false
     val device = InputDevice.getDevice(nativeEvent.deviceId) ?: return false
@@ -224,6 +250,7 @@ fun NativeComposerBar(
                                     modifier = Modifier
                                         .size(32.dp)
                                         .clip(CircleShape)
+                                        .focusProperties { canFocus = false }
                                         .clickable(onClick = onOpenUsage)
                                 ) {
                                     Box(contentAlignment = Alignment.Center) {
@@ -261,6 +288,7 @@ fun NativeComposerBar(
                             modifier = Modifier
                                 .size(32.dp)
                                 .clip(CircleShape)
+                                .focusProperties { canFocus = false }
                                 .clickable(onClick = onToggleControlsMenu)
                         ) {
                             Box(contentAlignment = Alignment.Center) {
@@ -323,6 +351,7 @@ fun NativeComposerBar(
                                 modifier = Modifier
                                     .size(24.dp)
                                     .clip(CircleShape)
+                                    .focusProperties { canFocus = false }
                                     .clickable(onClick = onClearAttachments)
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
@@ -354,6 +383,7 @@ fun NativeComposerBar(
                                     .size(44.dp)
                                     .clip(CircleShape)
                                     .background(ComposerChipBg)
+                                    .focusProperties { canFocus = false }
                                     .clickable(enabled = !isAttaching, onClick = onAttachClick),
                                 contentAlignment = Alignment.Center
                             ) {
@@ -414,8 +444,13 @@ fun NativeComposerBar(
                                         down = FocusRequester.Cancel
                                         left = FocusRequester.Cancel
                                         right = FocusRequester.Cancel
+                                        next = FocusRequester.Cancel
+                                        previous = FocusRequester.Cancel
                                     }
                                     .onPreviewKeyEvent { keyEvent ->
+                                        if (shouldConsumeUnconsumedDirectionalKey(keyEvent.key)) {
+                                            normalizeDirectionalKeyEventSource(keyEvent.nativeKeyEvent)
+                                        }
                                         val isEnter = keyEvent.key == Key.Enter || keyEvent.key == Key.NumPadEnter
                                         if (isSlashMenuOpen && keyEvent.type == KeyEventType.KeyDown) {
                                             when (keyEvent.key) {
@@ -488,6 +523,7 @@ fun NativeComposerBar(
                                     .size(44.dp)
                                     .clip(CircleShape)
                                     .background(if (isVoiceListening) Color(0xFFD94A4A) else ComposerChipBg)
+                                    .focusProperties { canFocus = false }
                                     .clickable(onClick = onVoiceClick),
                                 contentAlignment = Alignment.Center
                             ) {
@@ -518,6 +554,7 @@ fun NativeComposerBar(
                                 .size(44.dp)
                                 .clip(CircleShape)
                                 .background(buttonColor)
+                                .focusProperties { canFocus = false }
                                 .clickable(enabled = showStop || canSend) {
                                     if (showStop) onStop() else onSend(false)
                                 },
@@ -562,6 +599,7 @@ private fun ComposerSelectorChip(
         modifier = Modifier
             .height(32.dp)
             .clip(CircleShape)
+            .focusProperties { canFocus = false }
             .clickable(onClick = onClick)
     ) {
         Row(

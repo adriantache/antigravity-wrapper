@@ -91,6 +91,8 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import com.adriantache.antigravitywrapper.bridge.AntigravityWebBridge
 import com.adriantache.antigravitywrapper.bridge.AttachedFilePayload
 import com.adriantache.antigravitywrapper.bridge.BridgeConfig
@@ -112,6 +114,8 @@ import com.adriantache.antigravitywrapper.ui.components.SettingsDialog
 import com.adriantache.antigravitywrapper.ui.components.SlashCommandsOverlayCard
 import com.adriantache.antigravitywrapper.ui.components.UsageOverlayCard
 import com.adriantache.antigravitywrapper.ui.components.dispatchEscapeEvent
+import com.adriantache.antigravitywrapper.ui.components.isDirectionalKeyCode
+import com.adriantache.antigravitywrapper.ui.components.normalizeDirectionalKeyEventSource
 import com.adriantache.antigravitywrapper.ui.theme.AntigravityWrapperTheme
 import com.adriantache.antigravitywrapper.util.DownloadHelper
 import com.adriantache.antigravitywrapper.util.DownloadOutcome
@@ -130,6 +134,17 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var preferencesManager: PreferencesManager
     val incomingUrl = mutableStateOf<String?>(null)
+    @Volatile
+    var isNativeInputFocused: Boolean = false
+
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        if (isNativeInputFocused && isDirectionalKeyCode(event.keyCode)) {
+            normalizeDirectionalKeyEventSource(event)
+            super.dispatchKeyEvent(event)
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -259,6 +274,11 @@ fun AntigravityApp(
     var draftFieldValue by rememberSaveable(stateSaver = TextFieldValue.Saver) {
         mutableStateOf(TextFieldValue(""))
     }
+    var pendingReloadReset by remember { mutableStateOf(false) }
+    var awaitingWebToNativeSnapshot by remember { mutableStateOf(false) }
+    var editedInWebMode by remember { mutableStateOf(false) }
+    var inFlightSentText by remember { mutableStateOf<String?>(null) }
+    var inFlightSendKey by remember { mutableStateOf("") }
     var attachedFileNames by remember { mutableStateOf<List<String>>(emptyList()) }
     var isAttachingFiles by remember { mutableStateOf(false) }
     var isSendingMessage by remember { mutableStateOf(false) }
@@ -282,6 +302,7 @@ fun AntigravityApp(
     var showPermissionsSheet by remember { mutableStateOf(false) }
     var isLoadingPermissions by remember { mutableStateOf(false) }
     var availablePermissions by remember { mutableStateOf<List<PermissionOption>>(emptyList()) }
+    var showSettingsDialog by remember { mutableStateOf(false) }
 
     // Floating Usage card & composer controls menu state (stays above composer without changing focus/keyboard state)
     var showUsageCard by remember { mutableStateOf(false) }
@@ -317,13 +338,13 @@ fun AntigravityApp(
 
     fun updateDraftFieldValue(updated: TextFieldValue) {
         draftFieldValue = updated
-        val key = activeConversationKey.ifBlank { composerState.conversationKey }
-        if (key.isNotBlank()) {
-            activeConversationKey = key
+        val candidateKey = activeConversationKey.ifBlank { composerState.conversationKey }
+        if (candidateKey.isNotBlank() && !ComposerBridgeProtocol.isTransientConversationKey(candidateKey)) {
+            activeConversationKey = candidateKey
             if (updated.text.isNotEmpty()) {
-                draftsByConversation[key] = updated.text
+                draftsByConversation[candidateKey] = updated.text
             } else {
-                draftsByConversation.remove(key)
+                draftsByConversation.remove(candidateKey)
             }
         }
     }
@@ -331,6 +352,31 @@ fun AntigravityApp(
     fun setProgrammaticDraft(updated: String, cursor: Int = updated.length) {
         val clamped = cursor.coerceIn(0, updated.length)
         updateDraftFieldValue(TextFieldValue(text = updated, selection = TextRange(clamped)))
+    }
+
+    fun flushActiveDraftNow() {
+        val key = activeConversationKey.ifBlank { composerState.conversationKey }
+        if (key.isNotBlank() && !ComposerBridgeProtocol.isTransientConversationKey(key)) {
+            val text = draftFieldValue.text
+            if (text.isNotEmpty()) {
+                draftsByConversation[key] = text
+            } else {
+                draftsByConversation.remove(key)
+            }
+            preferencesManager.saveDraft(key, text)
+        }
+    }
+
+    DisposableEffect(activity) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                flushActiveDraftNow()
+            }
+        }
+        activity.lifecycle.addObserver(observer)
+        onDispose {
+            activity.lifecycle.removeObserver(observer)
+        }
     }
 
     val handleDownloadOutcome: (DownloadOutcome) -> Unit = { outcome ->
@@ -373,29 +419,40 @@ fun AntigravityApp(
             context = context.applicationContext,
             configuredServerUrlProvider = { latestConfiguredUrl },
             onComposerStateChanged = { state ->
-                val newKey = state.conversationKey
-                val isNative = latestIsNativeComposerEnabled
-                if (state.hasComposer && newKey.isNotBlank() && newKey != activeConversationKey) {
-                    if (activeConversationKey.isNotBlank()) {
-                        val currentDraft = draftFieldValue.text
-                        if (currentDraft.isNotEmpty()) {
-                            draftsByConversation[activeConversationKey] = currentDraft
-                        } else {
-                            draftsByConversation.remove(activeConversationKey)
+                if (state.hasComposer && state.conversationKey.isNotBlank()) {
+                    val transition = ComposerBridgeProtocol.resolveConversationDraftTransition(
+                        activeKey = activeConversationKey,
+                        currentDraftText = draftFieldValue.text,
+                        incomingState = state,
+                        pendingReloadReset = pendingReloadReset,
+                        existingDrafts = draftsByConversation
+                    )
+                    if (transition.clearPendingReloadReset) {
+                        pendingReloadReset = false
+                    }
+                    if (transition.keysToPersist.isNotEmpty()) {
+                        transition.keysToPersist.forEach { (k, v) ->
+                            if (v.isNotEmpty()) {
+                                draftsByConversation[k] = v
+                            } else {
+                                draftsByConversation.remove(k)
+                            }
                         }
-                        preferencesManager.saveDraft(activeConversationKey, currentDraft)
+                        preferencesManager.saveDraftsBatch(transition.keysToPersist)
                     }
-                    activeConversationKey = newKey
-                    if (isNative) {
-                        setProgrammaticDraft(draftsByConversation[newKey].orEmpty())
-                    } else {
-                        setProgrammaticDraft("")
+                    activeConversationKey = transition.nextActiveKey
+                    if (transition.nextDraftText != draftFieldValue.text) {
+                        setProgrammaticDraft(transition.nextDraftText)
+                    } else if (transition.didSwitchConversation && draftFieldValue.text.isNotEmpty()) {
+                        setProgrammaticDraft(transition.nextDraftText)
                     }
-                    attachedFileNames = emptyList()
-                    showUsageCard = false
-                    showControlsMenu = false
-                    slashPopupDismissedForStart = -1
-                    slashSelectedIndex = 0
+                    if (transition.didSwitchConversation) {
+                        attachedFileNames = emptyList()
+                        showUsageCard = false
+                        showControlsMenu = false
+                        slashPopupDismissedForStart = -1
+                        slashSelectedIndex = 0
+                    }
                 }
                 composerState = state
             },
@@ -438,11 +495,30 @@ fun AntigravityApp(
             },
             onSendResult = { ok, error ->
                 isSendingMessage = false
+                val sentSnapshot = inFlightSentText
+                val sentKey = inFlightSendKey
+                inFlightSentText = null
+                inFlightSendKey = ""
                 if (ok) {
-                    setProgrammaticDraft("")
-                    if (activeConversationKey.isNotBlank()) {
-                        draftsByConversation.remove(activeConversationKey)
-                        preferencesManager.saveDraft(activeConversationKey, "")
+                    if (sentKey.isNotBlank() && activeConversationKey.isNotBlank() && sentKey != activeConversationKey) {
+                        draftsByConversation.remove(sentKey)
+                        preferencesManager.saveDraft(sentKey, "")
+                    } else {
+                        val remaining = ComposerBridgeProtocol.computeRemainingDraftAfterSend(
+                            currentDraft = draftFieldValue.text,
+                            sentDraft = sentSnapshot
+                        )
+                        setProgrammaticDraft(remaining)
+                        if (activeConversationKey.isNotBlank() &&
+                            !ComposerBridgeProtocol.isTransientConversationKey(activeConversationKey)
+                        ) {
+                            if (remaining.isNotEmpty()) {
+                                draftsByConversation[activeConversationKey] = remaining
+                            } else {
+                                draftsByConversation.remove(activeConversationKey)
+                            }
+                            preferencesManager.saveDraft(activeConversationKey, remaining)
+                        }
                     }
                     attachedFileNames = emptyList()
                     // Dismiss on-screen soft keyboard after sending, but keep focus for hardware keyboards
@@ -483,31 +559,54 @@ fun AntigravityApp(
                 }
             },
             onDownloadOutcome = handleDownloadOutcome,
-            onWebDraftChanged = { text, convKey, isSnapshot ->
+            onWebDraftChanged = { text, convKey, isSnapshot, hasEditor ->
                 val currentIsNative = latestIsNativeComposerEnabled
-                if (!currentIsNative || isSnapshot) {
-                    val resolvedKey = convKey.ifBlank { activeConversationKey.ifBlank { composerState.conversationKey } }
-                    if (convKey.isNotBlank() && activeConversationKey.isNotBlank() && convKey != activeConversationKey) {
-                        if (text.isNotEmpty()) {
-                            draftsByConversation[convKey] = text
-                        } else {
-                            draftsByConversation.remove(convKey)
+                val acceptInNative = currentIsNative && isSnapshot && awaitingWebToNativeSnapshot
+                if (acceptInNative) {
+                    awaitingWebToNativeSnapshot = false
+                }
+                if (hasEditor && (!currentIsNative || acceptInNative)) {
+                    if (!currentIsNative && !isSnapshot) {
+                        editedInWebMode = true
+                    }
+                    // Never allow an unedited empty hidden web editor to swallow a non-empty native draft
+                    val shouldApply = !currentIsNative || text.isNotEmpty() || editedInWebMode
+                    if (shouldApply) {
+                        if (currentIsNative) {
+                            editedInWebMode = false
                         }
-                        preferencesManager.saveDraft(convKey, text)
-                    } else {
-                        if (resolvedKey.isNotBlank()) {
-                            activeConversationKey = resolvedKey
-                        }
-                        if (text != draftFieldValue.text) {
-                            setProgrammaticDraft(text)
-                        }
-                        if (resolvedKey.isNotBlank()) {
+                        val resolvedKey = convKey.takeIf { !ComposerBridgeProtocol.isTransientConversationKey(it) }
+                            ?: activeConversationKey.ifBlank { composerState.conversationKey }
+                        if (convKey.isNotBlank() &&
+                            !ComposerBridgeProtocol.isTransientConversationKey(convKey) &&
+                            activeConversationKey.isNotBlank() &&
+                            convKey != activeConversationKey
+                        ) {
                             if (text.isNotEmpty()) {
-                                draftsByConversation[resolvedKey] = text
+                                draftsByConversation[convKey] = text
                             } else {
-                                draftsByConversation.remove(resolvedKey)
+                                draftsByConversation.remove(convKey)
                             }
-                            preferencesManager.saveDraft(resolvedKey, text)
+                            preferencesManager.saveDraft(convKey, text)
+                        } else {
+                            if (resolvedKey.isNotBlank() &&
+                                !ComposerBridgeProtocol.isTransientConversationKey(resolvedKey)
+                            ) {
+                                activeConversationKey = resolvedKey
+                            }
+                            if (text != draftFieldValue.text) {
+                                setProgrammaticDraft(text)
+                            }
+                            if (resolvedKey.isNotBlank() &&
+                                !ComposerBridgeProtocol.isTransientConversationKey(resolvedKey)
+                            ) {
+                                if (text.isNotEmpty()) {
+                                    draftsByConversation[resolvedKey] = text
+                                } else {
+                                    draftsByConversation.remove(resolvedKey)
+                                }
+                                preferencesManager.saveDraft(resolvedKey, text)
+                            }
                         }
                     }
                 }
@@ -524,6 +623,10 @@ fun AntigravityApp(
                 }
                 blockWebViewFocusForSlash = false
                 applyWebViewFocusBlock(webViewInstance, blockWebViewFocusForUsage)
+            },
+            onFrameReady = { _ ->
+                flushActiveDraftNow()
+                pendingReloadReset = true
             }
         )
     }
@@ -654,8 +757,30 @@ fun AntigravityApp(
         }
     }
 
+    var settledHasComposer by remember { mutableStateOf(false) }
+    LaunchedEffect(
+        composerState.hasComposer,
+        isComposerFocused,
+        isPageLoading,
+        isNativeComposerEnabled,
+        hasConnectionError
+    ) {
+        if (composerState.hasComposer) {
+            settledHasComposer = true
+        } else if (!isNativeComposerEnabled || hasConnectionError || isPageLoading || !isComposerFocused) {
+            settledHasComposer = false
+        } else {
+            // Brief grace period while focused so a 1-frame web layout reflow cannot
+            // unmount BasicTextField and tear down the IME InputConnection mid-word.
+            delay(250L)
+            if (!composerState.hasComposer) {
+                settledHasComposer = false
+            }
+        }
+    }
+
     val showNativeComposer = isNativeComposerEnabled &&
-        composerState.hasComposer &&
+        (composerState.hasComposer || settledHasComposer) &&
         !hasConnectionError
     val composerHeightDp = with(density) { composerHeightPx.toDp() }
     val isSplitLayout = showNativeComposer &&
@@ -668,6 +793,7 @@ fun AntigravityApp(
     }
 
     fun switchNativeComposerMode(enabled: Boolean, showSwitchToWebHint: Boolean = false) {
+        flushActiveDraftNow()
         isNativeComposerEnabled = enabled
         preferencesManager.isNativeComposerEnabled = enabled
         webBridge.updateConfig(
@@ -681,6 +807,8 @@ fun AntigravityApp(
             )
         )
         if (!enabled) {
+            awaitingWebToNativeSnapshot = false
+            editedInWebMode = false
             voiceDictationController.cancel()
             showUsageCard = false
             showControlsMenu = false
@@ -698,6 +826,7 @@ fun AntigravityApp(
                 }
             }
         } else {
+            awaitingWebToNativeSnapshot = true
             webBridge.requestDraft()
         }
     }
@@ -718,7 +847,9 @@ fun AntigravityApp(
 
     // Debounce persisting the active conversation's draft to SharedPreferences
     LaunchedEffect(activeConversationKey, draftFieldValue.text) {
-        if (activeConversationKey.isNotBlank()) {
+        if (activeConversationKey.isNotBlank() &&
+            !ComposerBridgeProtocol.isTransientConversationKey(activeConversationKey)
+        ) {
             delay(400L)
             preferencesManager.saveDraft(activeConversationKey, draftFieldValue.text)
         }
@@ -726,8 +857,17 @@ fun AntigravityApp(
 
     // Sync initial draft when entering a conversation in Web input mode
     LaunchedEffect(activeConversationKey, isNativeComposerEnabled, composerState.hasComposer) {
-        if (!isNativeComposerEnabled && composerState.hasComposer && activeConversationKey.isNotBlank()) {
-            webBridge.requestDraft()
+        if (!isNativeComposerEnabled &&
+            composerState.hasComposer &&
+            activeConversationKey.isNotBlank() &&
+            !ComposerBridgeProtocol.isTransientConversationKey(activeConversationKey)
+        ) {
+            val saved = draftsByConversation[activeConversationKey].orEmpty()
+            if (saved.isNotEmpty()) {
+                webBridge.setDraft(saved, focus = false)
+            } else {
+                webBridge.requestDraft()
+            }
         }
     }
 
@@ -748,9 +888,11 @@ fun AntigravityApp(
     // Guard against stuck sending spinner if iframe navigates mid-send
     LaunchedEffect(isSendingMessage) {
         if (isSendingMessage) {
-            delay(3000L)
+            delay(4500L)
             if (isSendingMessage) {
                 isSendingMessage = false
+                inFlightSentText = null
+                inFlightSendKey = ""
                 snackbarHostState.showSnackbar(
                     message = "Send timed out — your draft was kept",
                     duration = SnackbarDuration.Short
@@ -772,9 +914,18 @@ fun AntigravityApp(
     LaunchedEffect(showNativeComposer) {
         if (!showNativeComposer) {
             isComposerFocused = false
+            activity.isNativeInputFocused = false
             showControlsMenu = false
             voiceDictationController.cancel()
         }
+    }
+
+    LaunchedEffect(isComposerFocused, showNativeComposer, showModelSheet, showPermissionsSheet, showSettingsDialog) {
+        activity.isNativeInputFocused = isComposerFocused &&
+            showNativeComposer &&
+            !showModelSheet &&
+            !showPermissionsSheet &&
+            !showSettingsDialog
     }
 
     LaunchedEffect(activeConversationKey) {
@@ -938,15 +1089,14 @@ fun AntigravityApp(
 
     LaunchedEffect(pendingIncomingUrl) {
         pendingIncomingUrl?.let { url ->
+            flushActiveDraftNow()
+            pendingReloadReset = true
             hasConnectionError = false
             currentUrl = url
             webViewInstance?.loadUrl(url)
             activity.incomingUrl.value = null
         }
     }
-
-    // Settings dialog state
-    var showSettingsDialog by remember { mutableStateOf(false) }
 
     // Double-back & stuck-history trackers
     var lastBackPressTime by remember { mutableLongStateOf(0L) }
@@ -1158,6 +1308,8 @@ fun AntigravityApp(
                         webViewInstance = webView
                     },
                     onPageStarted = {
+                        flushActiveDraftNow()
+                        pendingReloadReset = true
                         isPageLoading = true
                         hasConnectionError = false
                         attachedFileNames = emptyList()
@@ -1376,6 +1528,10 @@ fun AntigravityApp(
                     focusRequester = composerFocusRequester,
                     onFocusChanged = { focused ->
                         isComposerFocused = focused
+                        activity.isNativeInputFocused = focused &&
+                            !showModelSheet &&
+                            !showPermissionsSheet &&
+                            !showSettingsDialog
                     },
                     onSlashMenuMoveSelection = { delta ->
                         if (filteredSlashCommands.isNotEmpty()) {
@@ -1405,10 +1561,14 @@ fun AntigravityApp(
                             showUsageCard = false
                             showControlsMenu = false
                             lastSendWasHardwareKeyboard = fromHardwareKeyboard
+                            inFlightSentText = currentDraft
+                            inFlightSendKey = activeConversationKey.ifBlank { composerState.conversationKey }
                             isSendingMessage = true
                             val posted = webBridge.sendMessage(currentDraft)
                             if (!posted) {
                                 isSendingMessage = false
+                                inFlightSentText = null
+                                inFlightSendKey = ""
                                 lastSendWasHardwareKeyboard = false
                                 coroutineScope.launch {
                                     snackbarHostState.showSnackbar("Session not ready yet")

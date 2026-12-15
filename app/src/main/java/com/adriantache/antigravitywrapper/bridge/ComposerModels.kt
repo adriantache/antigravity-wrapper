@@ -6,6 +6,8 @@ import org.json.JSONObject
 data class ComposerState(
     val hasComposer: Boolean = false,
     val conversationKey: String = "",
+    val fallbackConversationKey: String = "",
+    val isUserNavigation: Boolean = false,
     val currentModel: String = "",
     val currentPermissions: String = "",
     val isGenerating: Boolean = false,
@@ -13,6 +15,16 @@ data class ComposerState(
     val hasAttach: Boolean = false,
     val composerLeftFraction: Float = 0f,
     val composerRightFraction: Float = 1f
+)
+
+data class DraftTransitionResult(
+    val nextActiveKey: String,
+    val nextDraftText: String,
+    val preserveSelection: Boolean,
+    val updatedDrafts: Map<String, String>,
+    val keysToPersist: Map<String, String>,
+    val didSwitchConversation: Boolean,
+    val clearPendingReloadReset: Boolean
 )
 
 data class ModelOption(
@@ -114,7 +126,8 @@ sealed class BridgeEvent {
     data class WebDraftChanged(
         val text: String,
         val conversationKey: String = "",
-        val isSnapshot: Boolean = false
+        val isSnapshot: Boolean = false,
+        val hasEditor: Boolean = true
     ) : BridgeEvent()
     data class SlashCommandsLoaded(
         val conversationKey: String = "",
@@ -139,6 +152,8 @@ object ComposerBridgeProtocol {
                         ComposerState(
                             hasComposer = json.optBoolean("hasComposer", false),
                             conversationKey = normalizeSingleLine(json.optString("conversationKey", "")),
+                            fallbackConversationKey = normalizeSingleLine(json.optString("fallbackConversationKey", "")),
+                            isUserNavigation = json.optBoolean("isUserNavigation", false),
                             currentModel = json.optString("currentModel", ""),
                             currentPermissions = json.optString("currentPermissions", ""),
                             isGenerating = json.optBoolean("isGenerating", false),
@@ -296,13 +311,15 @@ object ComposerBridgeProtocol {
                 "webDraftChanged" -> BridgeEvent.WebDraftChanged(
                     text = json.optString("text", ""),
                     conversationKey = normalizeSingleLine(json.optString("conversationKey", "")),
-                    isSnapshot = false
+                    isSnapshot = false,
+                    hasEditor = json.optBoolean("hasEditor", true)
                 )
 
                 "webDraftSnapshot" -> BridgeEvent.WebDraftChanged(
                     text = json.optString("text", ""),
                     conversationKey = normalizeSingleLine(json.optString("conversationKey", "")),
-                    isSnapshot = true
+                    isSnapshot = true,
+                    hasEditor = json.optBoolean("hasEditor", true)
                 )
 
                 "slashCommandsList" -> {
@@ -584,5 +601,237 @@ object ComposerBridgeProtocol {
         }
 
         return matched.ifEmpty { sections }
+    }
+
+    fun isTransientConversationKey(key: String): Boolean =
+        key.isBlank() || key.startsWith("url:")
+
+    fun findSavedDraftForConversation(
+        primaryKey: String,
+        fallbackKey: String,
+        drafts: Map<String, String>
+    ): Pair<String, String?> {
+        if (primaryKey.isNotBlank()) {
+            val direct = drafts[primaryKey]
+            if (!direct.isNullOrEmpty()) return direct to null
+        }
+        if (fallbackKey.isNotBlank() && fallbackKey != primaryKey) {
+            val fallback = drafts[fallbackKey]
+            if (!fallback.isNullOrEmpty()) return fallback to fallbackKey
+        }
+
+        val cleanTitle = when {
+            primaryKey.startsWith("conv:", ignoreCase = true) ->
+                primaryKey.substring(5).trim().lowercase()
+            fallbackKey.startsWith("conv:", ignoreCase = true) ->
+                fallbackKey.substring(5).trim().lowercase()
+            else -> ""
+        }
+        if (cleanTitle.length >= 3) {
+            for ((k, v) in drafts) {
+                if (v.isEmpty() || k == primaryKey) continue
+                if (k.startsWith("conv:", ignoreCase = true) &&
+                    k.substring(5).trim().lowercase() == cleanTitle
+                ) {
+                    return v to k
+                }
+                if (k.startsWith("sidebar:") || k.startsWith("header:") || k.startsWith("bar:")) {
+                    val rest = k.substringAfter(':').trim().lowercase()
+                    if (rest == cleanTitle ||
+                        rest.startsWith("$cleanTitle ") ||
+                        rest.startsWith("$cleanTitle·") ||
+                        rest.startsWith("$cleanTitle•") ||
+                        rest.startsWith("$cleanTitle|")
+                    ) {
+                        return v to k
+                    }
+                }
+            }
+        }
+        return "" to null
+    }
+
+    fun resolveConversationDraftTransition(
+        activeKey: String,
+        currentDraftText: String,
+        incomingState: ComposerState,
+        pendingReloadReset: Boolean,
+        existingDrafts: Map<String, String>
+    ): DraftTransitionResult {
+        val newKey = incomingState.conversationKey
+        val fallbackKey = incomingState.fallbackConversationKey
+        if (!incomingState.hasComposer || newKey.isBlank()) {
+            return DraftTransitionResult(
+                nextActiveKey = activeKey,
+                nextDraftText = currentDraftText,
+                preserveSelection = true,
+                updatedDrafts = existingDrafts,
+                keysToPersist = emptyMap(),
+                didSwitchConversation = false,
+                clearPendingReloadReset = false
+            )
+        }
+
+        val drafts = LinkedHashMap(existingDrafts)
+        val persist = LinkedHashMap<String, String>()
+
+        fun putDraft(key: String, text: String) {
+            if (key.isBlank()) return
+            if (text.isNotEmpty()) {
+                drafts[key] = text
+            } else {
+                drafts.remove(key)
+            }
+            persist[key] = text
+        }
+
+        // 0. Same active conversation key
+        if (newKey == activeKey) {
+            if (currentDraftText.isEmpty() && drafts[newKey].isNullOrEmpty() && fallbackKey.isNotBlank()) {
+                val (rescued, migratedFrom) = findSavedDraftForConversation(newKey, fallbackKey, drafts)
+                if (rescued.isNotEmpty()) {
+                    putDraft(newKey, rescued)
+                    if (migratedFrom != null && migratedFrom != newKey) {
+                        putDraft(migratedFrom, "")
+                    }
+                    return DraftTransitionResult(
+                        nextActiveKey = newKey,
+                        nextDraftText = rescued,
+                        preserveSelection = false,
+                        updatedDrafts = drafts,
+                        keysToPersist = persist,
+                        didSwitchConversation = false,
+                        clearPendingReloadReset = !isTransientConversationKey(newKey)
+                    )
+                }
+            }
+            return DraftTransitionResult(
+                nextActiveKey = activeKey,
+                nextDraftText = currentDraftText,
+                preserveSelection = true,
+                updatedDrafts = drafts,
+                keysToPersist = persist,
+                didSwitchConversation = false,
+                clearPendingReloadReset = !isTransientConversationKey(newKey)
+            )
+        }
+
+        // 1. Ignore transient boot/shell fallback keys ("url:...") when we already have a real key
+        if (isTransientConversationKey(newKey) && !isTransientConversationKey(activeKey)) {
+            if (currentDraftText.isNotEmpty()) {
+                putDraft(activeKey, currentDraftText)
+            }
+            return DraftTransitionResult(
+                nextActiveKey = activeKey,
+                nextDraftText = currentDraftText,
+                preserveSelection = true,
+                updatedDrafts = drafts,
+                keysToPersist = persist,
+                didSwitchConversation = false,
+                clearPendingReloadReset = false
+            )
+        }
+
+        // 2. Initial bind from blank or transient key -> real key
+        if (isTransientConversationKey(activeKey)) {
+            if (currentDraftText.isNotEmpty()) {
+                if (activeKey.isNotBlank()) {
+                    putDraft(activeKey, "")
+                }
+                putDraft(newKey, currentDraftText)
+                return DraftTransitionResult(
+                    nextActiveKey = newKey,
+                    nextDraftText = currentDraftText,
+                    preserveSelection = true,
+                    updatedDrafts = drafts,
+                    keysToPersist = persist,
+                    didSwitchConversation = false,
+                    clearPendingReloadReset = !isTransientConversationKey(newKey)
+                )
+            }
+            val (restored, migratedFrom) = findSavedDraftForConversation(newKey, fallbackKey, drafts)
+            if (restored.isNotEmpty() && migratedFrom != null && migratedFrom != newKey) {
+                putDraft(newKey, restored)
+                putDraft(migratedFrom, "")
+            }
+            return DraftTransitionResult(
+                nextActiveKey = newKey,
+                nextDraftText = restored,
+                preserveSelection = false,
+                updatedDrafts = drafts,
+                keysToPersist = persist,
+                didSwitchConversation = false,
+                clearPendingReloadReset = !isTransientConversationKey(newKey)
+            )
+        }
+
+        // 3. Involuntary key change without user navigation or page-reload reset
+        // (layout shift, orientation/foldable resize, "new:..." -> "id:...", "conv:..." -> "id:...", or auto-titling)
+        val isGenuineSwitch = incomingState.isUserNavigation || pendingReloadReset
+        if (!isGenuineSwitch) {
+            if (currentDraftText.isNotEmpty()) {
+                val shouldMoveRatherThanCopy = activeKey.startsWith("new:") ||
+                    activeKey.startsWith("url:") ||
+                    (activeKey.startsWith("conv:") && newKey.startsWith("id:"))
+                if (shouldMoveRatherThanCopy) {
+                    putDraft(activeKey, "")
+                } else {
+                    putDraft(activeKey, currentDraftText)
+                }
+                putDraft(newKey, currentDraftText)
+                return DraftTransitionResult(
+                    nextActiveKey = newKey,
+                    nextDraftText = currentDraftText,
+                    preserveSelection = true,
+                    updatedDrafts = drafts,
+                    keysToPersist = persist,
+                    didSwitchConversation = false,
+                    clearPendingReloadReset = false
+                )
+            } else {
+                val (restored, migratedFrom) = findSavedDraftForConversation(newKey, fallbackKey, drafts)
+                if (restored.isNotEmpty() && migratedFrom != null && migratedFrom != newKey) {
+                    putDraft(newKey, restored)
+                    putDraft(migratedFrom, "")
+                }
+                return DraftTransitionResult(
+                    nextActiveKey = newKey,
+                    nextDraftText = restored,
+                    preserveSelection = restored.isEmpty(),
+                    updatedDrafts = drafts,
+                    keysToPersist = persist,
+                    didSwitchConversation = false,
+                    clearPendingReloadReset = false
+                )
+            }
+        }
+
+        // 4. Genuine conversation switch (explicit user navigation or post-reload screen change)
+        putDraft(activeKey, currentDraftText)
+        val (restored, migratedFrom) = findSavedDraftForConversation(newKey, fallbackKey, drafts)
+        if (restored.isNotEmpty() && migratedFrom != null && migratedFrom != newKey) {
+            putDraft(newKey, restored)
+            putDraft(migratedFrom, "")
+        }
+        return DraftTransitionResult(
+            nextActiveKey = newKey,
+            nextDraftText = restored,
+            preserveSelection = false,
+            updatedDrafts = drafts,
+            keysToPersist = persist,
+            didSwitchConversation = true,
+            clearPendingReloadReset = !isTransientConversationKey(newKey)
+        )
+    }
+
+    fun computeRemainingDraftAfterSend(
+        currentDraft: String,
+        sentDraft: String?
+    ): String {
+        if (sentDraft == null || currentDraft == sentDraft) return ""
+        if (sentDraft.isNotEmpty() && currentDraft.startsWith(sentDraft)) {
+            return currentDraft.substring(sentDraft.length).trimStart('\n')
+        }
+        return currentDraft
     }
 }

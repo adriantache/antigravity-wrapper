@@ -6,11 +6,13 @@ import com.adriantache.antigravitywrapper.bridge.AntigravityDownloadScript
 import com.adriantache.antigravitywrapper.bridge.BridgeConfig
 import com.adriantache.antigravitywrapper.bridge.BridgeEvent
 import com.adriantache.antigravitywrapper.bridge.ComposerBridgeProtocol
+import com.adriantache.antigravitywrapper.bridge.ComposerState
 import com.adriantache.antigravitywrapper.bridge.SlashCommandOption
 import com.adriantache.antigravitywrapper.bridge.SlashQueryMatch
 import com.adriantache.antigravitywrapper.bridge.UsageQuotaItem
 import com.adriantache.antigravitywrapper.bridge.UsageSection
 import com.adriantache.antigravitywrapper.ui.components.EnterKeyAction
+import com.adriantache.antigravitywrapper.ui.components.isDirectionalKeyCode
 import com.adriantache.antigravitywrapper.ui.components.resolveExternalKeyboardEnterAction
 import com.adriantache.antigravitywrapper.ui.components.shouldConsumeUnconsumedDirectionalKey
 import org.json.JSONObject
@@ -497,11 +499,12 @@ class ComposerBridgeProtocolTest {
         assertFalse(changed.isSnapshot)
 
         val snapshot = ComposerBridgeProtocol.parseEvent(
-            """{"type":"webDraftSnapshot","text":"Synced","conversationKey":"id:xyz"}"""
+            """{"type":"webDraftSnapshot","text":"Synced","conversationKey":"id:xyz","hasEditor":false}"""
         ) as BridgeEvent.WebDraftChanged
         assertEquals("Synced", snapshot.text)
         assertEquals("id:xyz", snapshot.conversationKey)
         assertTrue(snapshot.isSnapshot)
+        assertFalse(snapshot.hasEditor)
 
         val slash = ComposerBridgeProtocol.parseEvent(
             """
@@ -618,5 +621,173 @@ class ComposerBridgeProtocolTest {
         assertFalse(shouldConsumeUnconsumedDirectionalKey(Key.Escape))
         assertFalse(shouldConsumeUnconsumedDirectionalKey(Key.Tab))
         assertFalse(shouldConsumeUnconsumedDirectionalKey(Key.A))
+
+        assertTrue(isDirectionalKeyCode(android.view.KeyEvent.KEYCODE_DPAD_UP))
+        assertTrue(isDirectionalKeyCode(android.view.KeyEvent.KEYCODE_DPAD_DOWN))
+        assertTrue(isDirectionalKeyCode(android.view.KeyEvent.KEYCODE_DPAD_LEFT))
+        assertTrue(isDirectionalKeyCode(android.view.KeyEvent.KEYCODE_DPAD_RIGHT))
+        assertFalse(isDirectionalKeyCode(android.view.KeyEvent.KEYCODE_ENTER))
+        assertFalse(isDirectionalKeyCode(android.view.KeyEvent.KEYCODE_TAB))
+    }
+
+    @Test
+    fun resolveConversationDraftTransition_preservesDraftAcrossTransientReloadAndLayoutShifts() {
+        // 1. Transient boot/reload key ("url:/remote") never swallows active draft
+        val transientReload = ComposerBridgeProtocol.resolveConversationDraftTransition(
+            activeKey = "id:conv-1",
+            currentDraftText = "Important unsent message",
+            incomingState = ComposerState(
+                hasComposer = true,
+                conversationKey = "url:/remote",
+                isUserNavigation = false
+            ),
+            pendingReloadReset = true,
+            existingDrafts = mapOf("id:conv-1" to "Important unsent message")
+        )
+        assertEquals("id:conv-1", transientReload.nextActiveKey)
+        assertEquals("Important unsent message", transientReload.nextDraftText)
+        assertTrue(transientReload.preserveSelection)
+        assertFalse(transientReload.didSwitchConversation)
+        assertFalse(transientReload.clearPendingReloadReset)
+
+        // 2. Involuntary key promotion ("new:Project" -> "id:conv-1") keeps text on screen & moves draft cleanly
+        val newToId = ComposerBridgeProtocol.resolveConversationDraftTransition(
+            activeKey = "new:AntigravityWrapper",
+            currentDraftText = "Follow-up while session initializes",
+            incomingState = ComposerState(
+                hasComposer = true,
+                conversationKey = "id:conv-1",
+                fallbackConversationKey = "conv:fix input bug",
+                isUserNavigation = false
+            ),
+            pendingReloadReset = false,
+            existingDrafts = mapOf("new:AntigravityWrapper" to "Follow-up while session initializes")
+        )
+        assertEquals("id:conv-1", newToId.nextActiveKey)
+        assertEquals("Follow-up while session initializes", newToId.nextDraftText)
+        assertTrue(newToId.preserveSelection)
+        assertFalse(newToId.didSwitchConversation)
+        assertEquals("Follow-up while session initializes", newToId.updatedDrafts["id:conv-1"])
+        assertNull(newToId.updatedDrafts["new:AntigravityWrapper"])
+
+        // 3. Involuntary title update ("conv:old" -> "conv:new") without user navigation keeps text intact
+        val titleRename = ComposerBridgeProtocol.resolveConversationDraftTransition(
+            activeKey = "conv:initial title",
+            currentDraftText = "Still typing here",
+            incomingState = ComposerState(
+                hasComposer = true,
+                conversationKey = "conv:auto generated title",
+                isUserNavigation = false
+            ),
+            pendingReloadReset = false,
+            existingDrafts = mapOf("conv:initial title" to "Still typing here")
+        )
+        assertEquals("conv:auto generated title", titleRename.nextActiveKey)
+        assertEquals("Still typing here", titleRename.nextDraftText)
+        assertTrue(titleRename.preserveSelection)
+        assertFalse(titleRename.didSwitchConversation)
+        assertEquals("Still typing here", titleRename.updatedDrafts["conv:auto generated title"])
+    }
+
+    @Test
+    fun resolveConversationDraftTransition_savesAndRestoresAcrossSwitchesReloadsAndLegacyKeys() {
+        var drafts = mapOf<String, String>()
+
+        // User is in Conversation A ("id:conv-a") with a written draft, then taps Conversation B ("id:conv-b")
+        val switchToB = ComposerBridgeProtocol.resolveConversationDraftTransition(
+            activeKey = "id:conv-a",
+            currentDraftText = "My detailed bug report",
+            incomingState = ComposerState(
+                hasComposer = true,
+                conversationKey = "id:conv-b",
+                isUserNavigation = true
+            ),
+            pendingReloadReset = false,
+            existingDrafts = drafts
+        )
+        drafts = switchToB.updatedDrafts
+        assertEquals("id:conv-b", switchToB.nextActiveKey)
+        assertEquals("", switchToB.nextDraftText)
+        assertTrue(switchToB.didSwitchConversation)
+        assertEquals("My detailed bug report", drafts["id:conv-a"])
+
+        // User taps back to Conversation A -> draft is restored
+        val backToA = ComposerBridgeProtocol.resolveConversationDraftTransition(
+            activeKey = "id:conv-b",
+            currentDraftText = "",
+            incomingState = ComposerState(
+                hasComposer = true,
+                conversationKey = "id:conv-a",
+                isUserNavigation = true
+            ),
+            pendingReloadReset = false,
+            existingDrafts = drafts
+        )
+        assertEquals("id:conv-a", backToA.nextActiveKey)
+        assertEquals("My detailed bug report", backToA.nextDraftText)
+        assertTrue(backToA.didSwitchConversation)
+
+        // Page reload resets to "projects_list" while typing -> saves under "id:conv-a" and restores on return
+        val reloadToList = ComposerBridgeProtocol.resolveConversationDraftTransition(
+            activeKey = "id:conv-a",
+            currentDraftText = "My detailed bug report v2",
+            incomingState = ComposerState(
+                hasComposer = true,
+                conversationKey = "projects_list",
+                isUserNavigation = false
+            ),
+            pendingReloadReset = true,
+            existingDrafts = drafts
+        )
+        drafts = reloadToList.updatedDrafts
+        assertEquals("projects_list", reloadToList.nextActiveKey)
+        assertEquals("", reloadToList.nextDraftText)
+        assertTrue(reloadToList.clearPendingReloadReset)
+        assertEquals("My detailed bug report v2", drafts["id:conv-a"])
+
+        // Legacy v1.2.3-v1.2.13 stranded draft ("sidebar:Fix Native Input 2m ago") rescues & promotes to "id:..."
+        val legacyRescue = ComposerBridgeProtocol.resolveConversationDraftTransition(
+            activeKey = "projects_list",
+            currentDraftText = "",
+            incomingState = ComposerState(
+                hasComposer = true,
+                conversationKey = "id:377d4fca-7046-42a8-9c89-7e2022900a21",
+                fallbackConversationKey = "conv:fix native input",
+                isUserNavigation = true
+            ),
+            pendingReloadReset = false,
+            existingDrafts = mapOf("sidebar:Fix Native Input 2m ago" to "Rescued legacy draft")
+        )
+        assertEquals("Rescued legacy draft", legacyRescue.nextDraftText)
+        assertEquals(
+            "Rescued legacy draft",
+            legacyRescue.updatedDrafts["id:377d4fca-7046-42a8-9c89-7e2022900a21"]
+        )
+        assertNull(legacyRescue.updatedDrafts["sidebar:Fix Native Input 2m ago"])
+    }
+
+    @Test
+    fun computeRemainingDraftAfterSend_clearsSentPrefixWithoutSwallowingNewTyping() {
+        assertEquals("", ComposerBridgeProtocol.computeRemainingDraftAfterSend("Hello", "Hello"))
+        assertEquals("", ComposerBridgeProtocol.computeRemainingDraftAfterSend("Hello", null))
+        assertEquals(
+            "extra words",
+            ComposerBridgeProtocol.computeRemainingDraftAfterSend("Hello\nextra words", "Hello")
+        )
+        assertEquals(
+            "Completely new draft",
+            ComposerBridgeProtocol.computeRemainingDraftAfterSend("Completely new draft", "Old sent")
+        )
+    }
+
+    @Test
+    fun bridgeScript_usesStableConversationIdentityAndNeverQueriesGlobalMarkdownHeadings() {
+        val script = AntigravityBridgeScript.SCRIPT
+        assertTrue(script.contains("computeConversationIdentity"))
+        assertTrue(script.contains("extractConversationIdFromFiber"))
+        assertTrue(script.contains("isRootObscuredByAnotherRootPane"))
+        assertTrue(script.contains("markUserNavigation"))
+        assertTrue(script.contains("fallbackConversationKey"))
+        assertFalse(script.contains("document.querySelector('h1, h2')"))
     }
 }

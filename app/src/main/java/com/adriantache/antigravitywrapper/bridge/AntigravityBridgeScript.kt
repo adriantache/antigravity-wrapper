@@ -39,6 +39,7 @@ object AntigravityBridgeScript {
   var stateTimer = null;
   var navTimers = [];
   var lastKnownHref = window.location.href;
+  var lastUserNavAt = 0;
   var isSending = false;
   var isScrapingOverlay = false;
   var isSyncingDraft = false;
@@ -48,6 +49,10 @@ object AntigravityBridgeScript {
   var draftReportTimer = null;
   var knownSlashCommands = {};
   var pendingAttachBatches = {};
+
+  function markUserNavigation() {
+    lastUserNavAt = Date.now();
+  }
 
   function beginOverlayScrape() {
     isScrapingOverlay = true;
@@ -131,14 +136,68 @@ object AntigravityBridgeScript {
     return list;
   }
 
+  function findPaneBranchForRoot(root, otherRoots) {
+    var cur = root;
+    var candidate = null;
+    while (cur && cur.parentElement && cur.parentElement !== document.body && cur.parentElement !== document.documentElement) {
+      var parent = cur.parentElement;
+      var sharesWithOther = false;
+      for (var i = 0; i < otherRoots.length; i++) {
+        if (otherRoots[i] !== root && parent.contains(otherRoots[i])) {
+          sharesWithOther = true;
+          break;
+        }
+      }
+      if (sharesWithOther) {
+        return cur;
+      }
+      var r = cur.getBoundingClientRect();
+      if (r.width >= 100 && r.height >= 120) {
+        candidate = cur;
+      }
+      cur = parent;
+    }
+    return candidate || cur;
+  }
+
+  function isRootObscuredByAnotherRootPane(root, visibleRoots) {
+    if (visibleRoots.length <= 1) return false;
+    var branch = findPaneBranchForRoot(root, visibleRoots);
+    if (!branch) return false;
+    var r = branch.getBoundingClientRect();
+    if (r.width < 40 || r.height < 40) return false;
+    var cx = Math.max(1, Math.min(window.innerWidth - 1, r.left + r.width * 0.5));
+    var cy = Math.max(1, Math.min(window.innerHeight - 1, Math.max(40, r.top + Math.min(r.height * 0.45, 220))));
+    var topEl = document.elementFromPoint(cx, cy);
+    if (!topEl) return false;
+    if (branch.contains(topEl) || topEl.contains(branch)) return false;
+    for (var i = 0; i < visibleRoots.length; i++) {
+      var other = visibleRoots[i];
+      if (other === root) continue;
+      var otherBranch = findPaneBranchForRoot(other, visibleRoots);
+      if (otherBranch && (otherBranch.contains(topEl) || topEl.contains(otherBranch))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   function findComposerRoot() {
     var roots = findAllComposerRoots();
     if (roots.length === 0) return null;
     if (roots.length === 1) return roots[0];
+    var visible = [];
     for (var i = 0; i < roots.length; i++) {
-      if (isRootActuallyVisible(roots[i])) return roots[i];
+      if (isRootActuallyVisible(roots[i])) visible.push(roots[i]);
     }
-    return roots[0];
+    if (visible.length === 0) return roots[roots.length - 1];
+    if (visible.length === 1) return visible[0];
+    for (var j = visible.length - 1; j >= 0; j--) {
+      if (!isRootObscuredByAnotherRootPane(visible[j], visible)) {
+        return visible[j];
+      }
+    }
+    return visible[visible.length - 1];
   }
 
   function findComposerCard() {
@@ -430,21 +489,18 @@ object AntigravityBridgeScript {
       return false;
     }
 
-    // Only treat the sidebar as hiding the composer when it actually overlays the composer
-    // both horizontally AND vertically (the mobile Projects screen intentionally stacks a
-    // quick-start composer *below* the sidebar list, so sRect.bottom <= rootRect.top there).
+    // Only treat the sidebar as hiding the composer when the sidebar is actually visible on top
+    // (NOT obscured underneath a full-screen conversation pane) and overlays the composer
+    // both horizontally AND vertically (the mobile Projects screen stacks a quick-start composer
+    // *below* the sidebar list, so sRect.bottom <= rootRect.top there).
     var sidebar = document.querySelector('[data-testid="conversation-list-sidebar"], [data-sidebar-scroll-container="true"]');
-    if (sidebar) {
+    if (sidebar && !sidebar.contains(root) && isConversationListVisible()) {
       var sRect = sidebar.getBoundingClientRect();
-      var sVisible = sRect.width > 60 && sRect.height > 100 &&
-        sRect.right > 20 && sRect.left < window.innerWidth - 20;
-      if (sVisible) {
-        var overlapsHorizontally = sRect.right > rootRect.left + (rootRect.width * 0.5) &&
-          sRect.left < rootRect.right - (rootRect.width * 0.5);
-        var overlapsVertically = sRect.bottom > rootRect.top + 24;
-        if (overlapsHorizontally && overlapsVertically) {
-          return false;
-        }
+      var overlapsHorizontally = sRect.right > rootRect.left + (rootRect.width * 0.5) &&
+        sRect.left < rootRect.right - (rootRect.width * 0.5);
+      var overlapsVertically = sRect.bottom > rootRect.top + 24;
+      if (overlapsHorizontally && overlapsVertically) {
+        return false;
       }
     }
 
@@ -541,14 +597,7 @@ object AntigravityBridgeScript {
     var body = document.body;
     if (!body) return false;
     var allRoots = findAllComposerRoots();
-    var root = null;
-    for (var ri = 0; ri < allRoots.length; ri++) {
-      if (isRootActuallyVisible(allRoots[ri])) {
-        root = allRoots[ri];
-        break;
-      }
-    }
-    if (!root && allRoots.length > 0) root = allRoots[0];
+    var root = findComposerRoot();
 
     var hasComposer = typeof cachedHasComposer === 'boolean' ? cachedHasComposer : isRootActuallyVisible(root);
     var isNativeActive = config.nativeComposerEnabled && hasComposer;
@@ -676,7 +725,10 @@ object AntigravityBridgeScript {
     composerObserver = new MutationObserver(function() {
       scheduleStateReport();
       if (!config.nativeComposerEnabled && !isSyncingDraft) {
-        scheduleWebDraftReport();
+        var ed = findEditor();
+        if (ed && (document.activeElement === ed || (lastReportedWebDraft && lastReportedWebDraft.length > 0))) {
+          scheduleWebDraftReport();
+        }
       }
     });
     composerObserver.observe(root, {
@@ -687,74 +739,324 @@ object AntigravityBridgeScript {
     });
   }
 
-  function computeConversationKey(hasComposer) {
-    if (!hasComposer) return '';
+  var UUID_PATTERN = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+  var CONV_ID_PROP_PATTERN = /^(conversation|cascade|trajectory|thread|chat)(Id|_id|ID)$/;
+  var CONV_OBJ_PROP_PATTERN = /^(conversation|cascade|trajectory|thread|chat)$/;
+  var GENERIC_TITLE_PATTERN = /^(antigravity(\s+remote)?|new\s+(conversation|chat)|untitled(\s+conversation|\s+chat)?|conversations?|projects?|inbox|chats?|loading\.{0,3}|connecting\.{0,3}|reconnecting\.{0,3}|agent|remote\s+control)$/i;
+  var STANDALONE_TITLE_NOISE_PATTERN = /^(just\s+now|now|yesterday|today|\d{1,2}:\d{2}(?:\s*[ap]m)?|\d+\s*(?:s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|wk|wks|week|weeks|mo|month|months|y|yr|yrs|year|years)(?:\s+ago)?|(?:working|running|thinking|generating|waiting(?:\s+for\s+\w+)?|idle|active|online|offline|connected|connecting|reconnecting)\.{0,3}|back|close|menu|sidebar|new|share|more|settings?|usage|\d+)$/i;
 
-    // 1. Check iframe URL path/query/hash for a UUID conversation ID
+  function sanitizeConversationIdValue(val) {
+    if (typeof val === 'number' && isFinite(val)) return String(val);
+    if (typeof val !== 'string') return '';
+    var s = val.trim();
+    if (!s || s.length > 128) return '';
+    if (/^(new|null|undefined|none|default|root|app|sidebar|main|list|home)$/i.test(s)) return '';
+    var uuid = s.match(UUID_PATTERN);
+    if (uuid) return uuid[0].toLowerCase();
+    if (/^[a-zA-Z0-9][a-zA-Z0-9._:-]{3,96}$/.test(s)) return s;
+    return '';
+  }
+
+  function getReactFiber(el) {
+    if (!el || typeof el !== 'object') return null;
+    try {
+      var keys = Object.keys(el);
+      for (var i = 0; i < keys.length; i++) {
+        var k = keys[i];
+        if (k.indexOf('__reactFiber$') === 0 || k.indexOf('__reactInternalInstance$') === 0) {
+          return el[k];
+        }
+      }
+    } catch (e) {}
+    return null;
+  }
+
+  function extractConversationIdFromProps(props) {
+    if (!props || typeof props !== 'object') return '';
+    try {
+      var keys = Object.keys(props);
+      for (var i = 0; i < keys.length; i++) {
+        var k = keys[i];
+        if (CONV_ID_PROP_PATTERN.test(k)) {
+          var direct = sanitizeConversationIdValue(props[k]);
+          if (direct) return direct;
+        }
+      }
+      for (var j = 0; j < keys.length; j++) {
+        var ok = keys[j];
+        if (CONV_OBJ_PROP_PATTERN.test(ok)) {
+          var obj = props[ok];
+          if (obj && typeof obj === 'object') {
+            var nested = sanitizeConversationIdValue(
+              obj.id || obj.cascadeId || obj.trajectoryId || obj.conversationId || obj.threadId || obj.chatId || obj.uuid
+            );
+            if (nested) return nested;
+          }
+        }
+      }
+    } catch (e) {}
+    return '';
+  }
+
+  function extractConversationIdFromFiber(startEl, stopContainingEl, maxDepth, allowNonUuidKey) {
+    var cur = getReactFiber(startEl);
+    for (var depth = 0; cur && depth < maxDepth; depth++, cur = cur.return) {
+      try {
+        var sn = cur.stateNode;
+        if (stopContainingEl && sn && sn.nodeType === 1 && (sn === stopContainingEl || sn.contains(stopContainingEl))) {
+          break;
+        }
+        var fromProps = extractConversationIdFromProps(cur.memoizedProps);
+        if (fromProps) return fromProps;
+
+        if (typeof cur.key === 'string' && cur.key.length > 0) {
+          var keyUuid = cur.key.match(UUID_PATTERN);
+          if (keyUuid) return keyUuid[0].toLowerCase();
+          if (allowNonUuidKey && !/^\d+$/.test(cur.key)) {
+            var cleanKey = sanitizeConversationIdValue(cur.key);
+            if (cleanKey && cleanKey.length >= 6) return cleanKey;
+          }
+        }
+      } catch (e) {}
+    }
+    return '';
+  }
+
+  function extractConversationIdFromDomAncestors(root, stopContainingEl) {
+    var attrNames = [
+      'data-conversation-id',
+      'data-cascade-id',
+      'data-trajectory-id',
+      'data-thread-id',
+      'data-chat-id'
+    ];
+    var cur = root;
+    for (var depth = 0; cur && cur !== document.body && cur !== document.documentElement && depth < 25; depth++, cur = cur.parentElement) {
+      if (stopContainingEl && cur.contains(stopContainingEl)) break;
+      for (var i = 0; i < attrNames.length; i++) {
+        var v = sanitizeConversationIdValue(cur.getAttribute(attrNames[i]));
+        if (v) return v;
+      }
+    }
+    return '';
+  }
+
+  function extractConversationIdFromUrl() {
+    try {
+      var params = new URLSearchParams(window.location.search || '');
+      var paramNames = ['conversationId', 'cascadeId', 'trajectoryId', 'threadId', 'chatId', 'conversation_id', 'cascade_id'];
+      for (var i = 0; i < paramNames.length; i++) {
+        var val = sanitizeConversationIdValue(params.get(paramNames[i]));
+        if (val) return val;
+      }
+    } catch (e) {}
     var urlPart = (window.location.pathname || '') + (window.location.search || '') + (window.location.hash || '');
-    var uuidMatch = urlPart.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
-    if (uuidMatch) {
-      return 'id:' + uuidMatch[0].toLowerCase();
+    var uuidMatch = urlPart.match(UUID_PATTERN);
+    return uuidMatch ? uuidMatch[0].toLowerCase() : '';
+  }
+
+  function normalizeConversationTitle(raw) {
+    if (!raw || typeof raw !== 'string') return '';
+    var txt = raw
+      .replace(/[\u200B-\u200D\uFEFF]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!txt) return '';
+
+    // Strip trailing relative timestamps or live status suffixes without touching mid-sentence words
+    txt = txt
+      .replace(/(?:\s+[·•|—–-]\s+|\s+)(?:just\s+now|yesterday|today|\d{1,2}:\d{2}(?:\s*[ap]m)?|\d+\s*(?:s|sec|secs|m|min|mins|h|hr|hrs|d|day|days|w|wk|wks|mo|yr|yrs)(?:\s+ago)?)$/i, '')
+      .replace(/\s+[·•|—–-]\s+(?:working|running|thinking|generating|waiting(?:\s+for\s+\w+)?|loading|connecting|reconnecting)\.{0,3}$/i, '')
+      .replace(/^[\s·•|—–-]+|[\s·•|—–-]+$/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    if (!txt || txt.length < 2 || GENERIC_TITLE_PATTERN.test(txt) || STANDALONE_TITLE_NOISE_PATTERN.test(txt)) {
+      return '';
+    }
+    return txt.slice(0, 80);
+  }
+
+  function extractCleanTitleFromElement(container) {
+    if (!container) return '';
+    var candidates = [];
+    var titleEl = container.querySelector('[data-testid*="title" i], h1, h2, h3, [class*="truncate"]');
+    if (titleEl) candidates.push(titleEl);
+
+    var leaves = container.querySelectorAll('span, div, p, a, h1, h2, h3, h4');
+    for (var i = 0; i < leaves.length; i++) {
+      var el = leaves[i];
+      if (el.children.length > 0) continue;
+      var btnAnc = el.closest('button, [role="button"]');
+      if (btnAnc && btnAnc !== container && container.contains(btnAnc) && !el.closest('[data-testid*="title" i]')) {
+        continue;
+      }
+      candidates.push(el);
     }
 
-    // 2. Mobile full-width Projects / Conversations list quick-start composer
-    var sidebar = document.querySelector('[data-testid="conversation-list-sidebar"], [data-sidebar-scroll-container="true"]');
-    if (sidebar) {
-      var sRect = sidebar.getBoundingClientRect();
-      if (sRect.width >= window.innerWidth * 0.7 && sRect.right > 20 && sRect.left < window.innerWidth - 20) {
-        return 'projects_list';
+    for (var j = 0; j < candidates.length; j++) {
+      var raw = (candidates[j].textContent || '').trim();
+      if (!raw) continue;
+      var parts = raw.split(/\n|\s+[·•|]\s+/);
+      for (var p = 0; p < parts.length; p++) {
+        var seg = parts[p].replace(/\s+/g, ' ').trim();
+        if (!seg || STANDALONE_TITLE_NOISE_PATTERN.test(seg)) continue;
+        var cleaned = normalizeConversationTitle(seg);
+        if (cleaned) return cleaned;
       }
     }
 
-    // 3. New Conversation screen (shows project selector inside composer)
+    var fallbackRaw = (container.textContent || '').trim();
+    if (fallbackRaw) {
+      var fParts = fallbackRaw.split(/\n|\s+[·•|]\s+/);
+      for (var fp = 0; fp < fParts.length; fp++) {
+        var fSeg = fParts[fp].replace(/\s+/g, ' ').trim();
+        if (!fSeg || STANDALONE_TITLE_NOISE_PATTERN.test(fSeg)) continue;
+        var fCleaned = normalizeConversationTitle(fSeg);
+        if (fCleaned) return fCleaned;
+      }
+    }
+    return '';
+  }
+
+  function findConversationHeaderContainer(root, sidebar) {
+    if (!root) return null;
+    var rootRect = root.getBoundingClientRect();
+    if (rootRect.width < 10 && root.parentElement) {
+      rootRect = root.parentElement.getBoundingClientRect();
+    }
+
+    var anc = root.parentElement;
+    for (var depth = 0; anc && anc !== document.documentElement && depth < 18; depth++, anc = anc.parentElement) {
+      var headers = anc.querySelectorAll('header, [role="banner"], [data-testid*="conversation-header" i]');
+      for (var i = 0; i < headers.length; i++) {
+        var h = headers[i];
+        if (root.contains(h) || (sidebar && sidebar.contains(h))) continue;
+        if (!isElementVisible(h)) continue;
+        var hRect = h.getBoundingClientRect();
+        if (hRect.height < 16 || hRect.height > 128 || hRect.top < -8 || hRect.top > 128) continue;
+        if (rootRect.width >= 10 && (hRect.right <= rootRect.left + 20 || hRect.left >= rootRect.right - 20)) {
+          continue;
+        }
+        return h;
+      }
+    }
+
+    if (!isConversationListVisible()) {
+      var backBtn = findConversationBackButton();
+      if (backBtn) {
+        var row = backBtn.parentElement;
+        for (var rDepth = 0; row && row !== document.body && rDepth < 4; rDepth++, row = row.parentElement) {
+          if (root.contains(row) || (sidebar && sidebar.contains(row))) break;
+          var rRect = row.getBoundingClientRect();
+          if (rRect.top >= -8 && rRect.top <= 116 && rRect.height >= 24 && rRect.height <= 116 && rRect.width >= 140) {
+            var rowTitle = extractCleanTitleFromElement(row);
+            if (rowTitle) return row;
+          }
+        }
+      }
+    }
+
+    return null;
+  }
+
+  function computeConversationIdentity(hasComposer) {
+    if (!hasComposer) {
+      return { conversationKey: '', fallbackConversationKey: '' };
+    }
+
     var root = findComposerRoot();
+    var sidebar = document.querySelector('[data-testid="conversation-list-sidebar"], [data-sidebar-scroll-container="true"]');
+
+    // 1. Mobile full-width Projects / Conversations list quick-start composer
+    // Must check isConversationListVisible() because mobile keeps sidebar mounted underneath open conversations!
+    if (sidebar && isConversationListVisible()) {
+      var sRect = sidebar.getBoundingClientRect();
+      if (sRect.width >= window.innerWidth * 0.7 && sRect.right > 20 && sRect.left < window.innerWidth - 20) {
+        return { conversationKey: 'projects_list', fallbackConversationKey: '' };
+      }
+    }
+
+    // 2. New Conversation screen (shows project selector inside composer)
     var projectTrigger = root ? root.querySelector('[data-testid="project-selector-trigger"]') : null;
     if (projectTrigger) {
       var projName = extractTriggerLabel(projectTrigger, /^Select project,?\s*/i) || 'default';
-      return 'new:' + projName;
+      return { conversationKey: 'new:' + projName, fallbackConversationKey: '' };
     }
 
-    // 4. Active / selected conversation item in sidebar
-    if (sidebar) {
-      var activeItem = sidebar.querySelector('[aria-current="page"], [aria-selected="true"], [data-active="true"], [data-selected="true"]');
-      if (activeItem) {
-        var itemId = activeItem.getAttribute('data-conversation-id') ||
-          activeItem.getAttribute('data-id') ||
-          activeItem.getAttribute('href') ||
-          (activeItem.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 80);
-        if (itemId) return 'sidebar:' + itemId;
+    // 3. Extract stable conversation ID (URL -> DOM data-* -> React Fiber on composer -> active sidebar item)
+    var primaryId = extractConversationIdFromUrl();
+    if (!primaryId && root) {
+      primaryId = extractConversationIdFromDomAncestors(root, sidebar);
+    }
+    if (!primaryId && root) {
+      primaryId = extractConversationIdFromFiber(root, sidebar, 45, false);
+    }
+
+    var activeItem = sidebar
+      ? sidebar.querySelector('[aria-current="page"], [aria-selected="true"], [data-active="true"], [data-selected="true"]')
+      : null;
+
+    if (!primaryId && activeItem) {
+      primaryId = sanitizeConversationIdValue(
+        activeItem.getAttribute('data-conversation-id') ||
+        activeItem.getAttribute('data-cascade-id') ||
+        activeItem.getAttribute('data-trajectory-id') ||
+        activeItem.getAttribute('data-id')
+      );
+      if (!primaryId) {
+        var href = activeItem.getAttribute('href') || '';
+        var hrefUuid = href.match(UUID_PATTERN);
+        if (hrefUuid) {
+          primaryId = hrefUuid[0].toLowerCase();
+        } else if (href && href.length > 1 && href !== '#') {
+          primaryId = sanitizeConversationIdValue(href.replace(/^[#/]+/, '').replace(/\//g, '_'));
+        }
+      }
+      if (!primaryId) {
+        primaryId = extractConversationIdFromFiber(activeItem, sidebar, 8, true);
       }
     }
 
-    // 5. Top header / breadcrumb bar (or mobile header row next to Back button)
-    var header = document.querySelector('header, [role="banner"]');
-    if (header) {
-      var headerTxt = (header.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 100);
-      if (headerTxt) return 'header:' + headerTxt;
+    // 4. Extract clean normalized conversation title (never reads chat message markdown h1/h2!)
+    var headerContainer = findConversationHeaderContainer(root, sidebar);
+    var cleanTitle = extractCleanTitleFromElement(headerContainer);
+    if (!cleanTitle && activeItem) {
+      cleanTitle = extractCleanTitleFromElement(activeItem);
     }
-    var backBtn = document.querySelector('button[aria-label*="Back" i], button[title*="Back" i]');
-    if (backBtn && backBtn.parentElement) {
-      var barTxt = (backBtn.parentElement.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 100);
-      if (barTxt) return 'bar:' + barTxt;
+    if (!cleanTitle) {
+      cleanTitle = normalizeConversationTitle((document.title || '').trim());
+    }
+    var titleKey = cleanTitle ? ('conv:' + cleanTitle.toLowerCase()) : '';
+
+    if (primaryId) {
+      return {
+        conversationKey: 'id:' + primaryId.toLowerCase(),
+        fallbackConversationKey: titleKey
+      };
+    }
+    if (titleKey) {
+      return {
+        conversationKey: titleKey,
+        fallbackConversationKey: ''
+      };
     }
 
-    // 6. Fallback: first heading or non-generic document.title (O(1), no layout queries)
-    var heading = document.querySelector('h1, h2');
-    if (heading) {
-      var hTxt = (heading.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 80);
-      if (hTxt) return 'title:' + hTxt;
-    }
-    var docTitle = (document.title || '').trim();
-    if (docTitle && !/^antigravity(\s+remote)?$/i.test(docTitle)) {
-      return 'doctitle:' + docTitle.slice(0, 100);
-    }
+    var urlPart = (window.location.pathname || '') + (window.location.search || '') + (window.location.hash || '');
+    return {
+      conversationKey: 'url:' + urlPart,
+      fallbackConversationKey: ''
+    };
+  }
 
-    return 'url:' + urlPart;
+  function computeConversationKey(hasComposer) {
+    return computeConversationIdentity(hasComposer).conversationKey;
   }
 
   function computeComposerState(cachedHasComposer) {
     var hasComposer = typeof cachedHasComposer === 'boolean' ? cachedHasComposer : isComposerActuallyVisible();
-    var conversationKey = computeConversationKey(hasComposer);
+    var identity = computeConversationIdentity(hasComposer);
+    var isUserNav = (Date.now() - lastUserNavAt) < 4000;
     var modelTrigger = findModelTrigger();
     var permTrigger = findPermissionsTrigger();
     var stopBtn = findStopButton();
@@ -781,7 +1083,9 @@ object AntigravityBridgeScript {
     return {
       type: 'composerState',
       hasComposer: hasComposer,
-      conversationKey: conversationKey,
+      conversationKey: identity.conversationKey,
+      fallbackConversationKey: identity.fallbackConversationKey,
+      isUserNavigation: isUserNav,
       currentModel: extractTriggerLabel(modelTrigger, /^Select model,?\s*/i),
       currentPermissions: extractTriggerLabel(permTrigger, /^Agent permissions preset selector,?\s*/i),
       isGenerating: !!stopBtn,
@@ -964,14 +1268,26 @@ object AntigravityBridgeScript {
     var editor = findEditor();
     var hasComposer = isComposerActuallyVisible();
     var key = computeConversationKey(hasComposer);
-    var text = editor ? readEditorText(editor) : '';
+    if (!editor) {
+      if (force) {
+        postToNative({
+          type: 'webDraftSnapshot',
+          conversationKey: key,
+          text: '',
+          hasEditor: false
+        });
+      }
+      return;
+    }
+    var text = readEditorText(editor);
     if (!force && key === lastReportedWebDraftKey && text === lastReportedWebDraft) return;
     lastReportedWebDraftKey = key;
     lastReportedWebDraft = text;
     postToNative({
       type: force ? 'webDraftSnapshot' : 'webDraftChanged',
       conversationKey: key,
-      text: text
+      text: text,
+      hasEditor: true
     });
   }
 
@@ -2362,14 +2678,20 @@ object AntigravityBridgeScript {
     if (!(r.width > 60 && r.height > 100 && r.right > 20 && r.left < window.innerWidth - 20)) {
       return false;
     }
-    // Verify the sidebar is not obscured underneath a full-screen conversation pane
+    // Verify the sidebar is not obscured underneath a full-screen conversation pane.
+    // Probe two vertical points so a small toast/banner cannot cause a false negative.
     var cx = Math.max(1, Math.min(window.innerWidth - 1, r.left + r.width / 2));
-    var cy = Math.max(1, Math.min(window.innerHeight - 1, r.top + Math.min(r.height / 2, 160)));
-    var topEl = document.elementFromPoint(cx, cy);
-    if (topEl && !sidebar.contains(topEl) && !topEl.contains(sidebar)) {
-      return false;
+    var probeYs = [
+      Math.max(1, Math.min(window.innerHeight - 1, r.top + Math.min(r.height * 0.3, 140))),
+      Math.max(1, Math.min(window.innerHeight - 1, r.top + r.height * 0.55))
+    ];
+    for (var i = 0; i < probeYs.length; i++) {
+      var topEl = document.elementFromPoint(cx, probeYs[i]);
+      if (topEl && (sidebar.contains(topEl) || topEl.contains(sidebar))) {
+        return true;
+      }
     }
-    return true;
+    return false;
   }
 
   function clickElementSafely(el) {
@@ -2549,6 +2871,7 @@ object AntigravityBridgeScript {
 
     var backBtn = findConversationBackButton();
     if (backBtn && clickElementSafely(backBtn)) {
+      markUserNavigation();
       scheduleNavigationCheck();
       postToNative({
         type: 'navigateBackResult',
@@ -2735,9 +3058,35 @@ object AntigravityBridgeScript {
       }
     }, true);
     document.addEventListener('click', function(e) {
-      if (e && e.isTrusted) scheduleNavigationCheck();
+      if (!e || !e.isTrusted) return;
+      var target = e.target;
+      var composerRoot = findComposerRoot();
+      if (!composerRoot || !target || !composerRoot.contains(target)) {
+        markUserNavigation();
+      }
+      scheduleNavigationCheck();
+    }, true);
+    document.addEventListener('keydown', function(e) {
+      if (!e || !e.isTrusted) return;
+      if (e.key === 'Enter' || e.key === ' ') {
+        var target = e.target;
+        var composerRoot = findComposerRoot();
+        if (!composerRoot || !target || !composerRoot.contains(target)) {
+          markUserNavigation();
+        }
+      }
     }, true);
     document.addEventListener('input', function(e) {
+      if (!config.nativeComposerEnabled && !isSyncingDraft && e.target && e.target.closest && e.target.closest('[data-lexical-editor="true"]')) {
+        scheduleWebDraftReport();
+      }
+    }, true);
+    document.addEventListener('paste', function(e) {
+      if (!config.nativeComposerEnabled && !isSyncingDraft && e.target && e.target.closest && e.target.closest('[data-lexical-editor="true"]')) {
+        scheduleWebDraftReport();
+      }
+    }, true);
+    document.addEventListener('cut', function(e) {
       if (!config.nativeComposerEnabled && !isSyncingDraft && e.target && e.target.closest && e.target.closest('[data-lexical-editor="true"]')) {
         scheduleWebDraftReport();
       }
@@ -2748,8 +3097,14 @@ object AntigravityBridgeScript {
       }
     }, true);
     window.addEventListener('resize', scheduleStateReport);
-    window.addEventListener('popstate', scheduleNavigationCheck);
-    window.addEventListener('hashchange', scheduleNavigationCheck);
+    window.addEventListener('popstate', function() {
+      markUserNavigation();
+      scheduleNavigationCheck();
+    });
+    window.addEventListener('hashchange', function() {
+      markUserNavigation();
+      scheduleNavigationCheck();
+    });
 
     // Report SPA navigation changes immediately (conversation switching / back navigation)
     try {

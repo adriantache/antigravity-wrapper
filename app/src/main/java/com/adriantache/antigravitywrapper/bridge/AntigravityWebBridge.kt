@@ -37,8 +37,9 @@ class AntigravityWebBridge(
     private val onAttachResult: (ok: Boolean, fileNames: List<String>, error: String?) -> Unit = { _, _, _ -> },
     private val onRequestNativeFocus: () -> Unit = {},
     private val onDownloadOutcome: (DownloadOutcome) -> Unit = {},
-    private val onWebDraftChanged: (text: String, conversationKey: String, isSnapshot: Boolean) -> Unit = { _, _, _ -> },
-    private val onSlashCommandsLoaded: (conversationKey: String, items: List<SlashCommandOption>, ok: Boolean) -> Unit = { _, _, _ -> }
+    private val onWebDraftChanged: (text: String, conversationKey: String, isSnapshot: Boolean, hasEditor: Boolean) -> Unit = { _, _, _, _ -> },
+    private val onSlashCommandsLoaded: (conversationKey: String, items: List<SlashCommandOption>, ok: Boolean) -> Unit = { _, _, _ -> },
+    private val onFrameReady: (isMainFrame: Boolean) -> Unit = {}
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val downloadExecutor = Executors.newSingleThreadExecutor()
@@ -155,6 +156,9 @@ class AntigravityWebBridge(
         when (event) {
             BridgeEvent.Ready -> {
                 safePost(replyProxy, ComposerBridgeProtocol.encodeConfig(currentConfig))
+                if (composerFrameKey == null || composerFrameKey == frameKey || !isMainFrame) {
+                    postToMain { onFrameReady(isMainFrame) }
+                }
             }
 
             is BridgeEvent.ComposerStateChanged -> {
@@ -242,7 +246,9 @@ class AntigravityWebBridge(
             }
 
             is BridgeEvent.WebDraftChanged -> {
-                postToMain { onWebDraftChanged(event.text, event.conversationKey, event.isSnapshot) }
+                postToMain {
+                    onWebDraftChanged(event.text, event.conversationKey, event.isSnapshot, event.hasEditor)
+                }
             }
 
             is BridgeEvent.SlashCommandsLoaded -> {

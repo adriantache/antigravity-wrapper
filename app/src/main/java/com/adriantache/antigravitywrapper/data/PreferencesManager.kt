@@ -18,7 +18,7 @@ class PreferencesManager(context: Context) {
         private const val KEY_NATIVE_COMPOSER = "native_composer"
         private const val KEY_SHOW_VOICE_BUTTON = "show_voice_button"
         private const val KEY_CONVERSATION_DRAFTS = "conversation_drafts"
-        private const val MAX_SAVED_DRAFTS = 25
+        private const val MAX_SAVED_DRAFTS = 50
 
         const val DEFAULT_URL = "https://antigravity.google.com/remote?path=%2Fview%2Fremote-control"
     }
@@ -102,10 +102,18 @@ class PreferencesManager(context: Context) {
 
     fun saveDraft(conversationKey: String, draft: String) {
         if (conversationKey.isBlank()) return
+        saveDraftsBatch(mapOf(conversationKey to draft))
+    }
+
+    fun saveDraftsBatch(updates: Map<String, String>) {
+        if (updates.isEmpty()) return
         val current = LinkedHashMap(loadDrafts())
-        current.remove(conversationKey)
-        if (draft.isNotEmpty()) {
-            current[conversationKey] = draft
+        for ((key, draft) in updates) {
+            if (key.isBlank()) continue
+            current.remove(key)
+            if (draft.isNotEmpty()) {
+                current[key] = draft
+            }
         }
         while (current.size > MAX_SAVED_DRAFTS) {
             val oldestKey = current.keys.firstOrNull() ?: break
