@@ -40,6 +40,7 @@ object AntigravityBridgeScript {
   var navTimers = [];
   var lastKnownHref = window.location.href;
   var lastUserNavAt = 0;
+  var sawNarrowCollapsibleSidebar = false;
   var isSending = false;
   var isScrapingOverlay = false;
   var isSyncingDraft = false;
@@ -2740,17 +2741,405 @@ object AntigravityBridgeScript {
 
     if (isElementVisible(visibleOverlay)) {
       var closeBtn = visibleOverlay.querySelector(
-        'button[aria-label*="Close" i], button[aria-label*="Dismiss" i], button[title*="Close" i], button[aria-label*="Back" i]'
+        'button[aria-label*="Close" i], button[aria-label*="Dismiss" i], button[title*="Close" i], button[aria-label*="Hide" i], button[aria-label*="Collapse" i], button[aria-label*="Back" i]'
       );
       if (closeBtn && isElementVisible(closeBtn)) {
         clickElementSafely(closeBtn);
+      } else {
+        var backdrop = document.querySelector('[data-base-ui-backdrop], [class*="backdrop"]');
+        if (backdrop && backdrop !== visibleOverlay && !visibleOverlay.contains(backdrop) && isElementVisible(backdrop)) {
+          triggerElementClick(backdrop);
+        }
       }
     }
     scheduleNavigationCheck();
     return true;
   }
 
-  function findConversationBackButton() {
+  function isPanelVisibleOnTop(panel) {
+    if (!panel || !isElementVisible(panel)) return false;
+    var r = panel.getBoundingClientRect();
+    if (!(r.width > 60 && r.height > 100 && r.right > 20 && r.left < window.innerWidth - 20)) {
+      return false;
+    }
+    var cx = Math.max(1, Math.min(window.innerWidth - 1, r.left + r.width / 2));
+    var probeYs = [
+      Math.max(1, Math.min(window.innerHeight - 1, r.top + Math.min(r.height * 0.3, 140))),
+      Math.max(1, Math.min(window.innerHeight - 1, r.top + r.height * 0.55))
+    ];
+    for (var i = 0; i < probeYs.length; i++) {
+      var topEl = document.elementFromPoint(cx, probeYs[i]);
+      if (topEl && (panel.contains(topEl) || topEl.contains(panel))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function getButtonLabelText(el) {
+    if (!el) return '';
+    var aria = (el.getAttribute('aria-label') || '').trim();
+    var title = (el.getAttribute('title') || '').trim();
+    var testId = (el.getAttribute('data-testid') || '').trim();
+    var tooltipId = (el.getAttribute('data-tooltip-id') || '').trim();
+    var tooltipContent = (el.getAttribute('data-tooltip-content') || '').trim();
+    var text = (el.textContent || '').trim().replace(/\s+/g, ' ');
+    return (aria + ' ' + title + ' ' + testId + ' ' + tooltipId + ' ' + tooltipContent + ' ' + text).trim();
+  }
+
+  function getButtonSvgMeta(el) {
+    if (!el) return '';
+    var svg = el.querySelector('svg');
+    if (!svg) return '';
+    return ((svg.getAttribute('class') || '') + ' ' +
+      (svg.getAttribute('data-testid') || '') + ' ' +
+      (svg.getAttribute('aria-label') || '') + ' ' +
+      (svg.getAttribute('data-icon') || '')).trim();
+  }
+
+  function isOverlayPositionedPanel(el) {
+    var cur = el;
+    for (var d = 0; cur && cur !== document.body && cur !== document.documentElement && d < 5; d++, cur = cur.parentElement) {
+      var cs = window.getComputedStyle(cur);
+      if (cs.position === 'fixed' || cs.position === 'absolute') {
+        var z = parseInt(cs.zIndex, 10);
+        if (isFinite(z) && z >= 10) return true;
+        if (cs.position === 'fixed') return true;
+      }
+    }
+    return false;
+  }
+
+  function findOpenLeftSidebarInfo() {
+    var composerRoot = findComposerRoot();
+    var raw = null;
+    var primaryCandidates = Array.prototype.slice.call(
+      document.querySelectorAll('[data-testid="conversation-list-sidebar"], [data-sidebar-scroll-container="true"]')
+    );
+    for (var p = 0; p < primaryCandidates.length; p++) {
+      if (isPanelVisibleOnTop(primaryCandidates[p])) {
+        raw = primaryCandidates[p];
+        break;
+      }
+    }
+
+    if (!raw) {
+      var fallbacks = Array.prototype.slice.call(
+        document.querySelectorAll('aside, [role="complementary"], nav[aria-label*="sidebar" i], nav[aria-label*="conversation" i], [data-testid*="sidebar" i]')
+      );
+      for (var i = 0; i < fallbacks.length; i++) {
+        var cand = fallbacks[i];
+        var tag = (cand.tagName || '').toLowerCase();
+        if (tag === 'button' || tag === 'a' || tag === 'svg' || cand.getAttribute('role') === 'button') continue;
+        if (composerRoot && (cand.contains(composerRoot) || composerRoot.contains(cand))) continue;
+        if (!isPanelVisibleOnTop(cand)) continue;
+        var cr = cand.getBoundingClientRect();
+        if (cr.width >= 120 && cr.height >= 200 && cr.left <= 40 && cr.right < window.innerWidth - 36) {
+          raw = cand;
+          break;
+        }
+      }
+    }
+
+    if (!raw) return null;
+
+    var baseRect = raw.getBoundingClientRect();
+    var container = raw;
+    var cur = raw.parentElement;
+    for (var depth = 0; cur && cur !== document.body && cur !== document.documentElement && depth < 8; depth++, cur = cur.parentElement) {
+      if (composerRoot && cur.contains(composerRoot)) break;
+      var r = cur.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) break;
+      if (r.width > baseRect.width + 64) {
+        break;
+      }
+      container = cur;
+      if (cur.tagName === 'ASIDE' || cur.tagName === 'NAV' ||
+          cur.getAttribute('role') === 'complementary' ||
+          cur.getAttribute('role') === 'navigation' ||
+          cur.getAttribute('data-testid') === 'conversation-list-sidebar') {
+        break;
+      }
+    }
+
+    var sRect = container.getBoundingClientRect();
+    var scrollContainer = container.matches && container.matches('[data-sidebar-scroll-container="true"]')
+      ? container
+      : container.querySelector('[data-sidebar-scroll-container="true"]');
+
+    return {
+      raw: raw,
+      container: container,
+      scrollContainer: scrollContainer,
+      rect: sRect,
+      leavesRightArea: (window.innerWidth - sRect.right) >= 36,
+      isOverlayDrawer: isOverlayPositionedPanel(container)
+    };
+  }
+
+  function findSidebarBackdrop(sidebarContainer, sRect) {
+    if (!sRect || (window.innerWidth - sRect.right) < 36) return null;
+    var composerRoot = findComposerRoot();
+    var probeX = Math.min(window.innerWidth - 8, sRect.right + Math.max(20, (window.innerWidth - sRect.right) * 0.5));
+    var probeYs = [
+      Math.max(16, Math.min(window.innerHeight - 16, window.innerHeight * 0.5)),
+      Math.max(16, Math.min(window.innerHeight - 16, window.innerHeight * 0.25))
+    ];
+    for (var i = 0; i < probeYs.length; i++) {
+      var el = document.elementFromPoint(probeX, probeYs[i]);
+      if (!el || el === document.body || el === document.documentElement) continue;
+      if (sidebarContainer.contains(el)) continue;
+      if (composerRoot && (composerRoot.contains(el) || el.contains(composerRoot))) continue;
+      var cur = el;
+      for (var d = 0; cur && cur !== document.body && cur !== document.documentElement && d < 3; d++, cur = cur.parentElement) {
+        if (sidebarContainer.contains(cur)) break;
+        if (composerRoot && (composerRoot.contains(cur) || cur.contains(composerRoot))) break;
+        var cls = (typeof cur.className === 'string' ? cur.className : '') + ' ' +
+          (cur.getAttribute('data-testid') || '') + ' ' +
+          (cur.getAttribute('aria-label') || '');
+        var isExplicitBackdrop = cur.hasAttribute('data-base-ui-backdrop') ||
+          /\b(backdrop|scrim|overlay|dimmer|drawer[-_]?mask)\b/i.test(cls);
+        var cs = window.getComputedStyle(cur);
+        var r = cur.getBoundingClientRect();
+        var isFixedOrAbsScrim = (cs.position === 'fixed' || cs.position === 'absolute') &&
+          r.width >= window.innerWidth * 0.3 &&
+          r.height >= window.innerHeight * 0.5 &&
+          (cur.textContent || '').trim().length === 0 &&
+          cs.pointerEvents !== 'none';
+        if (isExplicitBackdrop || isFixedOrAbsScrim) {
+          return cur;
+        }
+      }
+    }
+    return null;
+  }
+
+  function findLeftSidebarCloseAction(info) {
+    if (!info) return null;
+    var composerRoot = findComposerRoot();
+    var sRect = info.rect;
+    var allowLooseMatching = info.leavesRightArea || info.isOverlayDrawer;
+    var excludedLabelPattern = /\b(new|add|create|plus|delete|remove|trash|send|stop|cancel|settings?|preferences?|refresh|reload|share|review|copy|more|search|filter|sort|attach|upload|voice|record|mic|model|permission|usage|edit|rename|archive|pin|star|thumbs|like|dislike|expand|maximize|account|profile|user|sign\s*out|log\s*out|help|feedback|theme|download|export|notification|workspace|terminal|browser)\b/i;
+    var excludedSvgPattern = /(plus|pen|edit|pencil|search|settings|gear|cog|trash|delete|refresh|rotate|share|more|ellipsis|bell|user|log[-_]?out|sun|moon|filter|sliders|sort|folder|home|inbox|help|info|check|copy|download|upload|paperclip|mic|panel[-_]?right)/i;
+
+    var candidates = Array.prototype.slice.call(
+      document.querySelectorAll('button, [role="button"]')
+    );
+
+    var tier1 = []; // Explicit close/hide/collapse/toggle sidebar/drawer or aria-expanded="true"
+    var tier2 = []; // Sidebar/drawer label or panel-left/sidebar SVG icon in header
+    var tier3 = []; // Close/dismiss/collapse/menu/chevron-left button when split-view or overlay drawer
+    var tier4 = []; // Unlabeled top-left/chat-edge icon button in split-view
+
+    for (var i = 0; i < candidates.length; i++) {
+      var el = candidates[i];
+      if (composerRoot && composerRoot.contains(el)) continue;
+      if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+      if (!isElementVisible(el)) continue;
+      if (el.getAttribute('aria-haspopup')) continue;
+
+      var cs = window.getComputedStyle(el);
+      if (cs.pointerEvents === 'none') continue;
+
+      var rect = el.getBoundingClientRect();
+      if (rect.width < 16 || rect.height < 16 || rect.width > 180 || rect.height > 64) continue;
+
+      var inSidebar = info.container.contains(el);
+      var inSidebarHeader = inSidebar && rect.top >= sRect.top - 8 && rect.top <= sRect.top + 96;
+      var inTopBarNearSidebar = !inSidebar && rect.top >= -4 && rect.top <= 112 &&
+        (rect.left <= 96 || (rect.left >= sRect.right - 20 && rect.left <= sRect.right + 140));
+
+      if (!inSidebarHeader && !inTopBarNearSidebar) continue;
+
+      // Never click conversation rows inside the scrollable list body
+      if (info.scrollContainer && info.scrollContainer.contains(el) && rect.top > sRect.top + 64) {
+        continue;
+      }
+      // Never click a clear button inside a search input form
+      if (el.closest('[role="search"], form')) continue;
+
+      var combined = getButtonLabelText(el);
+      var svgMeta = getButtonSvgMeta(el);
+      var hasExplicitSidebarWord = /\b(sidebar|side\s*bar|drawer)\b/i.test(combined);
+
+      if (excludedLabelPattern.test(combined) && !hasExplicitSidebarWord) {
+        continue;
+      }
+
+      var ariaControls = (el.getAttribute('aria-controls') || '').trim();
+      var controlsSidebar = !!ariaControls && (
+        (info.container.id && ariaControls.indexOf(info.container.id) !== -1) ||
+        (info.raw.id && ariaControls.indexOf(info.raw.id) !== -1) ||
+        /sidebar|drawer|nav/i.test(ariaControls)
+      );
+      var isExpandedToggle = el.getAttribute('aria-expanded') === 'true' &&
+        (controlsSidebar || /\b(sidebar|side\s*bar|drawer|navigation|nav|menu|conversations?)\b/i.test(combined));
+
+      var entry = { el: el, left: rect.left, top: rect.top, inSidebarHeader: inSidebarHeader };
+
+      // Tier 1: Explicit close/hide/collapse/toggle sidebar/drawer/navigation
+      if (/(close|hide|collapse|toggle)\s+(the\s+)?(left\s+)?(sidebar|side\s*bar|drawer|navigation|nav(\s+panel)?|conversation\s+list|conversations?\s+sidebar)/i.test(combined) ||
+          /(sidebar|side\s*bar|drawer)[-_ ]?(close|hide|collapse|toggle)/i.test(combined) ||
+          isExpandedToggle) {
+        tier1.push(entry);
+        continue;
+      }
+
+      // Tier 2: Sidebar/drawer label or panel-left / sidebar / chevrons-left SVG icon
+      if ((hasExplicitSidebarWord && !/\b(open|show|right)\b/i.test(combined)) ||
+          (/(panel[-_]?left[-_]?close|panel[-_]?left|sidebar[-_]?close|sidebar|chevrons[-_]?left|arrow[-_]?left[-_]?to[-_]?line)/i.test(svgMeta) &&
+           !/panel[-_]?right/i.test(svgMeta))) {
+        tier2.push(entry);
+        continue;
+      }
+
+      if (!allowLooseMatching) continue;
+
+      // Tier 3: Close/dismiss/collapse/hide/menu button in split-view or overlay drawer
+      if (inSidebarHeader && rect.top <= sRect.top + 72) {
+        if (/\b(close|dismiss|collapse|hide)\b/i.test(combined) ||
+            (/(^|[-_\s])(x|close|chevron[-_]?left|arrow[-_]?left)([-_\s]|$)/i.test(svgMeta) &&
+             rect.width <= 52 && rect.height <= 52)) {
+          tier3.push(entry);
+          continue;
+        }
+      }
+      if (inTopBarNearSidebar &&
+          (/\b(menu|navigation|nav)\b/i.test(combined) ||
+           /(menu|hamburger)/i.test(svgMeta))) {
+        tier3.push(entry);
+        continue;
+      }
+
+      // Tier 4: Unlabeled icon button at top-left of chat header next to sidebar or top-left of sidebar
+      if (!combined && el.querySelector('svg') && !excludedSvgPattern.test(svgMeta) &&
+          rect.width <= 52 && rect.height <= 52 && rect.top <= 76) {
+        var nearChatLeftEdge = inTopBarNearSidebar && rect.left >= sRect.right - 8 && rect.left <= sRect.right + 64;
+        var nearSidebarTopLeft = inSidebarHeader && rect.left <= 52;
+        if (nearChatLeftEdge || nearSidebarTopLeft) {
+          tier4.push(entry);
+        }
+      }
+    }
+
+    function pickBest(list) {
+      if (!list.length) return null;
+      list.sort(function(a, b) {
+        if (Math.abs(a.top - b.top) > 12) return a.top - b.top;
+        return a.left - b.left;
+      });
+      return list[0].el;
+    }
+
+    var highConfBtn = pickBest(tier1) || pickBest(tier2) || pickBest(tier3);
+    if (highConfBtn) {
+      return { type: 'button', el: highConfBtn };
+    }
+
+    if (allowLooseMatching) {
+      var backdrop = findSidebarBackdrop(info.container, sRect);
+      if (backdrop) {
+        return { type: 'backdrop', el: backdrop };
+      }
+    }
+
+    var fallbackBtn = pickBest(tier4);
+    if (fallbackBtn) {
+      return { type: 'button', el: fallbackBtn };
+    }
+
+    return null;
+  }
+
+  function findOpenRightSidebarCloseButton() {
+    var composerRoot = findComposerRoot();
+    var composerRect = null;
+    if (composerRoot && isRootActuallyVisible(composerRoot)) {
+      composerRect = composerRoot.getBoundingClientRect();
+      if (composerRect.width < 10 && composerRoot.parentElement) {
+        composerRect = composerRoot.parentElement.getBoundingClientRect();
+      }
+    }
+    var leftSidebar = document.querySelector('[data-testid="conversation-list-sidebar"], [data-sidebar-scroll-container="true"]');
+
+    var panelCandidates = Array.prototype.slice.call(
+      document.querySelectorAll(
+        'aside, [role="complementary"], [data-testid*="review" i], [data-testid*="right-sidebar" i], [data-testid*="side-panel" i], [data-testid*="changes-panel" i], [data-testid*="artifact-panel" i]'
+      )
+    );
+
+    var rightPanel = null;
+    for (var i = panelCandidates.length - 1; i >= 0; i--) {
+      var p = panelCandidates[i];
+      var tag = (p.tagName || '').toLowerCase();
+      if (tag === 'button' || tag === 'a' || tag === 'svg' || p.getAttribute('role') === 'button') continue;
+      if (leftSidebar && (p === leftSidebar || p.contains(leftSidebar) || leftSidebar.contains(p))) continue;
+      if (composerRoot && (p.contains(composerRoot) || composerRoot.contains(p))) continue;
+      if (!isPanelVisibleOnTop(p)) continue;
+      var pr = p.getBoundingClientRect();
+      var sitsRightOfComposer = !composerRect || pr.left >= composerRect.right - 16;
+      var isRightOverlay = isOverlayPositionedPanel(p);
+      if (pr.right >= window.innerWidth - 20 &&
+          pr.left >= window.innerWidth * 0.15 &&
+          pr.width >= 160 &&
+          pr.height >= window.innerHeight * 0.45 &&
+          (sitsRightOfComposer || isRightOverlay)) {
+        rightPanel = p;
+        break;
+      }
+    }
+
+    if (!rightPanel) return null;
+
+    var panelRect = rightPanel.getBoundingClientRect();
+    var buttons = Array.prototype.slice.call(rightPanel.querySelectorAll('button, [role="button"]'));
+    for (var j = 0; j < buttons.length; j++) {
+      var btn = buttons[j];
+      if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') continue;
+      if (!isElementVisible(btn)) continue;
+      if (btn.getAttribute('aria-haspopup')) continue;
+      var br = btn.getBoundingClientRect();
+      if (br.width < 16 || br.height < 16 || br.width > 160 || br.height > 56) continue;
+      if (br.top < panelRect.top - 8 || br.top > panelRect.top + 80) continue;
+
+      var combined = getButtonLabelText(btn);
+      var svgMeta = getButtonSvgMeta(btn);
+      if (/\b(close|dismiss|hide|collapse)\b/i.test(combined) ||
+          /(panel[-_]?right[-_]?close|panel[-_]?right|(^|[-_\s])(x|close)([-_\s]|$))/i.test(svgMeta)) {
+        return btn;
+      }
+    }
+    return null;
+  }
+
+  function dismissOpenSidebar() {
+    var leftInfo = findOpenLeftSidebarInfo();
+    if (leftInfo) {
+      var action = findLeftSidebarCloseAction(leftInfo);
+      if (action && action.el) {
+        var didTrigger = action.type === 'backdrop'
+          ? (triggerElementClick(action.el), true)
+          : clickElementSafely(action.el);
+        if (didTrigger) {
+          if (window.innerWidth < 600) {
+            sawNarrowCollapsibleSidebar = true;
+          }
+          scheduleNavigationCheck();
+          return 'closeSidebar';
+        }
+      }
+    }
+
+    var rightCloseBtn = findOpenRightSidebarCloseButton();
+    if (rightCloseBtn && clickElementSafely(rightCloseBtn)) {
+      scheduleNavigationCheck();
+      return 'closeRightSidebar';
+    }
+
+    return '';
+  }
+
+  function findConversationBackButton(suppressSidebarToggleOpen) {
     var composerRoot = findComposerRoot();
     var headerMaxTop = 112;
     var headerMaxBottom = 136;
@@ -2780,16 +3169,14 @@ object AntigravityBridgeScript {
       if (rect.top < -4 || rect.top > headerMaxTop || rect.bottom > headerMaxBottom) continue;
       if (rect.left < -4 || rect.left > leftMaxX) continue;
 
-      var aria = (el.getAttribute('aria-label') || '').trim();
-      var title = (el.getAttribute('title') || '').trim();
-      var testId = (el.getAttribute('data-testid') || '').trim();
-      var tooltipId = (el.getAttribute('data-tooltip-id') || '').trim();
-      var tooltipContent = (el.getAttribute('data-tooltip-content') || '').trim();
-      var text = (el.textContent || '').trim().replace(/\s+/g, ' ');
-      var combined = (aria + ' ' + title + ' ' + testId + ' ' + tooltipId + ' ' + tooltipContent + ' ' + text).trim();
+      var combined = getButtonLabelText(el);
       var hasPopup = !!el.getAttribute('aria-haspopup');
 
       if (excludedPattern.test(combined) && !/\bback\b/i.test(combined)) {
+        continue;
+      }
+
+      if (suppressSidebarToggleOpen && /\b(sidebar|side\s*bar|drawer|menu|navigation|nav)\b/i.test(combined) && !/\bback\b/i.test(combined)) {
         continue;
       }
 
@@ -2797,7 +3184,7 @@ object AntigravityBridgeScript {
 
       // Tier 1: Explicit Back / Return to conversations / Projects button
       if (/\bback\b/i.test(combined) ||
-          (!hasPopup && (
+          (!suppressSidebarToggleOpen && !hasPopup && (
             /\b(all\s+)?conversations?\b/i.test(combined) ||
             /\b(all\s+)?projects?\b/i.test(combined) ||
             /\binbox\b/i.test(combined)
@@ -2808,8 +3195,8 @@ object AntigravityBridgeScript {
 
       if (hasPopup) continue;
 
-      // Tier 2: Top-left sidebar / drawer / menu button (opens conversation list when hidden)
-      if (rect.left <= 96 && /\b(sidebar|drawer|navigation|nav|menu)\b/i.test(combined)) {
+      // Tier 2: Top-left sidebar / drawer / menu button (opens conversation list when hidden on mobile)
+      if (!suppressSidebarToggleOpen && rect.left <= 96 && /\b(sidebar|drawer|navigation|nav|menu)\b/i.test(combined)) {
         tier2.push(entry);
         continue;
       }
@@ -2818,16 +3205,15 @@ object AntigravityBridgeScript {
       if (rect.left <= 72 && rect.top <= 88 && rect.height <= 64) {
         var svg = el.querySelector('svg');
         if (svg) {
-          var svgCls = (svg.getAttribute('class') || '') + ' ' +
-            (svg.getAttribute('data-testid') || '') + ' ' +
-            (svg.getAttribute('aria-label') || '') + ' ' +
-            (svg.getAttribute('data-icon') || '');
-          if (rect.width <= Math.min(220, window.innerWidth * 0.6) &&
-              /(arrow[-_]?left|chevron[-_]?left|panel[-_]?left|sidebar|back|menu|hamburger)/i.test(svgCls)) {
+          var svgCls = getButtonSvgMeta(el);
+          var svgPattern = suppressSidebarToggleOpen
+            ? /(arrow[-_]?left|chevron[-_]?left|back)/i
+            : /(arrow[-_]?left|chevron[-_]?left|panel[-_]?left|sidebar|back|menu|hamburger)/i;
+          if (rect.width <= Math.min(220, window.innerWidth * 0.6) && svgPattern.test(svgCls)) {
             tier3.push(entry);
             continue;
           }
-          if (composerRoot && !combined && rect.left <= 48 && rect.top <= 76 && rect.width <= 60) {
+          if (!suppressSidebarToggleOpen && composerRoot && !combined && rect.left <= 48 && rect.top <= 76 && rect.width <= 60) {
             tier4.push(entry);
           }
         }
@@ -2858,6 +3244,18 @@ object AntigravityBridgeScript {
       return;
     }
 
+    var sidebarAction = dismissOpenSidebar();
+    if (sidebarAction) {
+      postToNative({
+        type: 'navigateBackResult',
+        requestId: requestId || '',
+        handled: true,
+        onConversationList: false,
+        action: sidebarAction
+      });
+      return;
+    }
+
     if (isConversationListVisible()) {
       postToNative({
         type: 'navigateBackResult',
@@ -2869,7 +3267,9 @@ object AntigravityBridgeScript {
       return;
     }
 
-    var backBtn = findConversationBackButton();
+    var isWideLayout = !!(config.isTablet || config.isDesktopMode || window.innerWidth >= 600);
+    var suppressSidebarToggleOpen = isWideLayout || sawNarrowCollapsibleSidebar;
+    var backBtn = findConversationBackButton(suppressSidebarToggleOpen);
     if (backBtn && clickElementSafely(backBtn)) {
       markUserNavigation();
       scheduleNavigationCheck();

@@ -1197,7 +1197,7 @@ fun AntigravityApp(
         }
 
         // First ask the Antigravity SPA frame to handle in-app back navigation
-        // (dismiss open web overlays, or click the mobile conversation Back button to return to the list).
+        // (dismiss open web overlays, close an open sidebar, or click the mobile conversation Back button to return to the list).
         webBridge.navigateBack { handled, onConversationList ->
             if (handled) {
                 lastGoBackIndex = -1
@@ -1206,7 +1206,7 @@ fun AntigravityApp(
                 return@navigateBack
             }
 
-            // Already on the conversation list (or tablet split-view with sidebar visible):
+            // Already on the root full-screen conversation list:
             // avoid bouncing into stale WebView history or Google auth redirects.
             if (onConversationList) {
                 handleRootBack()

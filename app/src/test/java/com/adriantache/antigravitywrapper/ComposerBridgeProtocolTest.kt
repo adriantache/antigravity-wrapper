@@ -790,4 +790,41 @@ class ComposerBridgeProtocolTest {
         assertTrue(script.contains("fallbackConversationKey"))
         assertFalse(script.contains("document.querySelector('h1, h2')"))
     }
+
+    @Test
+    fun bridgeScript_closesOpenSidebarOnBackAndPreventsToggleLoop() {
+        val script = AntigravityBridgeScript.SCRIPT
+        assertTrue(script.contains("findOpenLeftSidebarInfo"))
+        assertTrue(script.contains("findLeftSidebarCloseAction"))
+        assertTrue(script.contains("findSidebarBackdrop"))
+        assertTrue(script.contains("findOpenRightSidebarCloseButton"))
+        assertTrue(script.contains("dismissOpenSidebar"))
+        assertTrue(script.contains("suppressSidebarToggleOpen"))
+
+        val navBackStart = script.indexOf("function handleNavigateBack(")
+        assertTrue(navBackStart >= 0)
+        val navBackBody = script.substring(navBackStart, (navBackStart + 1600).coerceAtMost(script.length))
+        val overlayIdx = navBackBody.indexOf("dismissOpenWebOverlay()")
+        val sidebarIdx = navBackBody.indexOf("dismissOpenSidebar()")
+        val convListIdx = navBackBody.indexOf("isConversationListVisible()")
+        val backBtnIdx = navBackBody.indexOf("findConversationBackButton(suppressSidebarToggleOpen)")
+
+        assertTrue(overlayIdx in 0 until sidebarIdx)
+        assertTrue(sidebarIdx in 0 until convListIdx)
+        assertTrue(convListIdx in 0 until backBtnIdx)
+
+        val closeSidebarEvent = ComposerBridgeProtocol.parseEvent(
+            """{"type":"navigateBackResult","requestId":"back_3","handled":true,"onConversationList":false,"action":"closeSidebar"}"""
+        ) as BridgeEvent.BackNavigationResult
+        assertEquals("back_3", closeSidebarEvent.requestId)
+        assertTrue(closeSidebarEvent.handled)
+        assertFalse(closeSidebarEvent.onConversationList)
+        assertEquals("closeSidebar", closeSidebarEvent.action)
+
+        val closeRightSidebarEvent = ComposerBridgeProtocol.parseEvent(
+            """{"type":"navigateBackResult","requestId":"back_4","handled":true,"onConversationList":false,"action":"closeRightSidebar"}"""
+        ) as BridgeEvent.BackNavigationResult
+        assertTrue(closeRightSidebarEvent.handled)
+        assertEquals("closeRightSidebar", closeRightSidebarEvent.action)
+    }
 }

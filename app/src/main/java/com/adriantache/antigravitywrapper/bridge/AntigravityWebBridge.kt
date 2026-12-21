@@ -503,8 +503,8 @@ class AntigravityWebBridge(
 
     /**
      * Asks the active Antigravity SPA frame (and any other attached frames in priority order)
-     * to handle in-app back navigation: dismiss open web dialogs/menus, or click the mobile
-     * conversation Back button to return to the conversation list.
+     * to handle in-app back navigation: dismiss open web dialogs/menus, close an open sidebar,
+     * or click the mobile conversation Back button to return to the conversation list.
      */
     fun navigateBack(onResult: (handled: Boolean, onConversationList: Boolean) -> Unit) {
         postToMain {
