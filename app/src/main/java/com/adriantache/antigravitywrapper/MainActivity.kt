@@ -14,6 +14,8 @@ import android.net.NetworkRequest
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.speech.RecognizerIntent
@@ -119,6 +121,7 @@ import com.adriantache.antigravitywrapper.ui.components.normalizeDirectionalKeyE
 import com.adriantache.antigravitywrapper.ui.theme.AntigravityWrapperTheme
 import com.adriantache.antigravitywrapper.util.DownloadHelper
 import com.adriantache.antigravitywrapper.util.DownloadOutcome
+import com.adriantache.antigravitywrapper.util.KeepScreenOnController
 import com.adriantache.antigravitywrapper.util.NotificationHelper
 import com.adriantache.antigravitywrapper.util.UrlPolicy
 import com.adriantache.antigravitywrapper.util.VoiceDictationController
@@ -133,6 +136,29 @@ import kotlin.math.roundToInt
 class MainActivity : ComponentActivity() {
 
     private lateinit var preferencesManager: PreferencesManager
+    private val keepScreenOnHandler = Handler(Looper.getMainLooper())
+    private var keepScreenOnTimeoutRunnable: Runnable? = null
+    private val keepScreenOnController = KeepScreenOnController(
+        applyFlag = { keepOn ->
+            if (keepOn) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+        },
+        scheduleTimeout = { delayMs, onTimeout ->
+            val runnable = Runnable {
+                keepScreenOnTimeoutRunnable = null
+                onTimeout()
+            }
+            keepScreenOnTimeoutRunnable = runnable
+            keepScreenOnHandler.postDelayed(runnable, delayMs)
+        },
+        cancelScheduledTimeout = {
+            keepScreenOnTimeoutRunnable?.let { keepScreenOnHandler.removeCallbacks(it) }
+            keepScreenOnTimeoutRunnable = null
+        }
+    )
     val incomingUrl = mutableStateOf<String?>(null)
     @Volatile
     var isNativeInputFocused: Boolean = false
@@ -149,6 +175,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         preferencesManager = PreferencesManager(this)
+        keepScreenOnController.setEnabled(preferencesManager.isKeepScreenOn)
 
         handleIncomingIntent(intent)
         NotificationHelper.createNotificationChannel(this)
@@ -212,12 +239,32 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        keepScreenOnController.onResume()
+    }
+
+    override fun onPause() {
+        keepScreenOnController.onPause()
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        keepScreenOnController.onDestroy()
+        super.onDestroy()
+    }
+
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        keepScreenOnController.onUserInteraction()
+    }
+
+    fun onUserActivity() {
+        keepScreenOnController.onUserInteraction()
+    }
+
     fun applyKeepScreenOn(enable: Boolean) {
-        if (enable) {
-            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        } else {
-            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        }
+        keepScreenOnController.setEnabled(enable)
     }
 }
 
@@ -568,6 +615,7 @@ fun AntigravityApp(
                 if (hasEditor && (!currentIsNative || acceptInNative)) {
                     if (!currentIsNative && !isSnapshot) {
                         editedInWebMode = true
+                        activity.onUserActivity()
                     }
                     // Never allow an unedited empty hidden web editor to swallow a non-empty native draft
                     val shouldApply = !currentIsNative || text.isNotEmpty() || editedInWebMode
@@ -1514,7 +1562,10 @@ fun AntigravityApp(
                         composerHeightPx = coords.size.height
                     },
                     value = draftFieldValue,
-                    onValueChange = ::updateDraftFieldValue,
+                    onValueChange = { updated ->
+                        activity.onUserActivity()
+                        updateDraftFieldValue(updated)
+                    },
                     composerState = composerState,
                     attachedFileNames = attachedFileNames,
                     isAttaching = isAttachingFiles,

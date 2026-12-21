@@ -212,7 +212,7 @@ fun SettingsDialog(
                 // Toggle: Keep Screen On
                 SettingToggleRow(
                     title = "Keep Screen On",
-                    subtitle = "Prevent display timeout while viewing session",
+                    subtitle = "Prevent display timeout for 5 minutes after activity",
                     checked = isKeepScreenOn,
                     onCheckedChange = { isKeepScreenOn = it }
                 )

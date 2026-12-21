@@ -508,7 +508,7 @@ fun NativeComposerBar(
                                     fontSize = 15.sp,
                                     lineHeight = 21.sp
                                 ),
-                                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                cursorBrush = SolidColor(Color.White),
                                 keyboardOptions = KeyboardOptions(
                                     capitalization = KeyboardCapitalization.Sentences
                                 ),
@@ -591,6 +591,7 @@ fun NativeComposerBar(
 private fun ComposerSelectorChip(
     icon: ImageVector,
     label: String,
+    iconTint: Color = Color.White,
     onClick: () -> Unit
 ) {
     Surface(
@@ -610,7 +611,7 @@ private fun ComposerSelectorChip(
             Icon(
                 imageVector = icon,
                 contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
+                tint = iconTint,
                 modifier = Modifier.size(14.dp)
             )
             Text(
